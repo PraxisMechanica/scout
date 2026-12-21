@@ -889,17 +889,17 @@ public final class IndexDatabase: @unchecked Sendable {
         return String(decoding: buffer, as: UTF8.self)
     }
 
-    private static func packFloat16(_ vector: [Float]) -> [UInt8] {
+    static func packFloat16(_ vector: [Float]) -> [UInt8] {
         var bytes = [UInt8](repeating: 0, count: vector.count * 2)
         for (index, value) in vector.enumerated() {
-            let bits = Float16(value).bitPattern
+            let bits = floatToBinary16Bits(value)
             bytes[index * 2] = UInt8(truncatingIfNeeded: bits)
             bytes[index * 2 + 1] = UInt8(truncatingIfNeeded: bits >> 8)
         }
         return bytes
     }
 
-    private static func unpackFloat16(from rawPointer: UnsafeRawPointer, dimension: Int) -> [Float] {
+    static func unpackFloat16(from rawPointer: UnsafeRawPointer, dimension: Int) -> [Float] {
         let bytes = rawPointer.assumingMemoryBound(to: UInt8.self)
         var vector = [Float]()
         vector.reserveCapacity(dimension)
@@ -907,9 +907,80 @@ public final class IndexDatabase: @unchecked Sendable {
             let lo = UInt16(bytes[index * 2])
             let hi = UInt16(bytes[index * 2 + 1])
             let bits = lo | (hi << 8)
-            vector.append(Float(Float16(bitPattern: bits)))
+            vector.append(binary16BitsToFloat(bits))
         }
         return vector
+    }
+
+    private static func floatToBinary16Bits(_ value: Float) -> UInt16 {
+        let bits = value.bitPattern
+        let sign = UInt16((bits >> 16) & 0x8000)
+        let exponent = Int((bits >> 23) & 0xFF)
+        let mantissa = bits & 0x007F_FFFF
+
+        if exponent == 0xFF {
+            if mantissa == 0 {
+                return sign | 0x7C00
+            }
+            return sign | 0x7E00 | UInt16(mantissa >> 13)
+        }
+
+        if exponent == 0 {
+            return sign
+        }
+
+        let halfExponent = exponent - 112
+        if halfExponent >= 31 {
+            return sign | 0x7C00
+        }
+
+        if halfExponent <= 0 {
+            if halfExponent < -10 {
+                return sign
+            }
+            let fullMantissa = mantissa | 0x0080_0000
+            let shift = 14 - halfExponent
+            let subnormal = fullMantissa >> shift
+            let halfway = UInt32(1) << (shift - 1)
+            let remainder = fullMantissa & ((UInt32(1) << shift) - 1)
+            let roundUp = remainder > halfway || (remainder == halfway && (subnormal & 1) != 0)
+            return sign | UInt16(subnormal + (roundUp ? 1 : 0))
+        }
+
+        let roundedMantissa = mantissa >> 13
+        let remainder = mantissa & 0x1FFF
+        let roundUp = remainder > 0x1000 || (remainder == 0x1000 && (roundedMantissa & 1) != 0)
+        return sign | UInt16((halfExponent << 10) + Int(roundedMantissa + (roundUp ? 1 : 0)))
+    }
+
+    private static func binary16BitsToFloat(_ bits: UInt16) -> Float {
+        let sign = UInt32(bits & 0x8000) << 16
+        let exponent = UInt32((bits >> 10) & 0x1F)
+        let mantissa = UInt32(bits & 0x03FF)
+
+        if exponent == 0 {
+            if mantissa == 0 {
+                return Float(bitPattern: sign)
+            }
+            var normalized = mantissa
+            var floatExponent: UInt32 = 113
+            while (normalized & 0x0400) == 0 {
+                normalized <<= 1
+                floatExponent -= 1
+            }
+            normalized &= 0x03FF
+            return Float(bitPattern: sign | (floatExponent << 23) | (normalized << 13))
+        }
+
+        if exponent == 0x1F {
+            if mantissa == 0 {
+                return Float(bitPattern: sign | 0x7F80_0000)
+            }
+            return Float(bitPattern: sign | 0x7FC0_0000 | (mantissa << 13))
+        }
+
+        let floatExponent = exponent + 112
+        return Float(bitPattern: sign | (floatExponent << 23) | (mantissa << 13))
     }
 
     private static func nextPrefix(after prefix: String) -> String? {
