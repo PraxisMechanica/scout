@@ -1,0 +1,1094 @@
+import Darwin
+import Dispatch
+import Foundation
+
+public final class SearchEngine: @unchecked Sendable {
+    private static let metaFSEventIDKey = "fsevent_id"
+    private static let metaEmbedderIDKey = "embedder_id"
+    private static let embeddingBatchSize = 256
+    private static let ignoredEntryNames: Set<String> = [".", "..", ".DS_Store"]
+    private static let opaqueBundleExtensions: Set<String> = [
+        "app",
+        "framework",
+        "xcarchive",
+        "photoslibrary",
+        "appex",
+        "kext",
+        "bundle",
+        "xcodeproj",
+        "xcworkspace",
+        "playground",
+    ]
+
+    public let config: SearchConfig
+    public let database: IndexDatabase
+    public let trigramIndex: TrigramIndex
+    public let vectorIndex: VectorIndex
+    public let embedder: any TextEmbedder
+    public let documentExtractor: any DocumentExtractor
+
+    private let weights: HybridRanker.Weights
+    private let primarySource: IndexedFileSearchSource
+    private let normalizedRoots: [String]
+    private let rootMappings: [(logical: String, canonical: String)]
+    private let normalizedExcludedPrefixes: [(exact: String, withSlash: String)]
+    private let eventQueue = DispatchQueue(label: "com.scout.search-engine.events", qos: .utility)
+
+    private let lock = NSLock()
+    private var extraSources: [any SearchSource]
+    private var status: IndexStatus = .idle(totalItems: 0, vectorItems: 0)
+    private var statusHandler: (@Sendable (IndexStatus) -> Void)?
+    private var watcher: FSEventsWatcher?
+    private var embedTask: Task<Void, Never>?
+    private var rescanTask: Task<Void, Never>?
+    private var rescanTaskID: UInt64 = 0
+    private var lastInaccessibleRoots: [String] = []
+    private var pathToItemID: [String: Int64] = [:]
+    private var lifecycleGeneration: UInt64 = 0
+
+    public init(
+        config: SearchConfig = .default(),
+        embedder: any TextEmbedder = HybridWordEmbedder(),
+        documentExtractor: any DocumentExtractor = FilenameDocumentExtractor(),
+        extraSources: [any SearchSource] = [],
+        weights: HybridRanker.Weights = .default
+    ) throws {
+        self.config = config
+        self.database = try IndexDatabase(path: config.databasePath)
+        self.trigramIndex = TrigramIndex()
+        self.vectorIndex = VectorIndex(dimension: embedder.dimension)
+        self.embedder = embedder
+        self.documentExtractor = documentExtractor
+        self.weights = weights
+        self.extraSources = extraSources
+        self.primarySource = IndexedFileSearchSource(
+            trigramIndex: trigramIndex,
+            vectorIndex: vectorIndex,
+            embedder: embedder,
+            database: database,
+            weights: weights,
+            enableVectorSearch: config.enableVectorSearch
+        )
+
+        var roots: [String] = []
+        var mappings: [(logical: String, canonical: String)] = []
+        for rawRoot in config.roots {
+            let normalized = Self.normalizePath(rawRoot)
+            guard !normalized.isEmpty else { continue }
+            roots.append(normalized)
+            if let canonical = Self.canonicalPath(for: normalized), canonical != normalized {
+                mappings.append((logical: normalized, canonical: canonical))
+            }
+        }
+        self.normalizedRoots = roots
+        self.rootMappings = mappings.sorted { $0.canonical.count > $1.canonical.count }
+        self.normalizedExcludedPrefixes = config.excludedPathPrefixes.compactMap { raw in
+            let normalized = Self.normalizePath(raw)
+            guard !normalized.isEmpty else { return nil }
+            let withSlash = normalized == "/" ? "/" : normalized + "/"
+            return (exact: normalized, withSlash: withSlash)
+        }
+    }
+
+    deinit {
+        stop()
+    }
+
+    public func registerSource(_ source: any SearchSource) {
+        lock.withLock {
+            extraSources.append(source)
+        }
+    }
+
+    public var currentStatus: IndexStatus {
+        lock.withLock { status }
+    }
+
+    public func setStatusHandler(_ handler: @escaping @Sendable (IndexStatus) -> Void) {
+        let snapshot = lock.withLock { () -> IndexStatus in
+            statusHandler = handler
+            return status
+        }
+        handler(snapshot)
+    }
+
+    public func start() async {
+        let generation = beginNewGeneration(cancelRescan: true)
+
+        do {
+            let existingItems = try database.loadAllItems()
+            guard isCurrent(generation) else { return }
+
+            let existingVectors = try database.loadVectors(
+                modelID: embedder.modelID,
+                dimension: embedder.dimension
+            )
+            guard isCurrent(generation) else { return }
+
+            let idMap = Self.buildPathToIDMap(from: existingItems)
+            let validIDs = Set(existingItems.map(\.id))
+
+            trigramIndex.rebuild(items: existingItems)
+            vectorIndex.rebuild(entries: existingVectors.filter { validIDs.contains($0.itemID) })
+            lock.withLock {
+                pathToItemID = idMap
+            }
+            emitStatus(.idle(totalItems: trigramIndex.count, vectorItems: vectorIndex.count))
+        } catch {
+            guard isCurrent(generation) else { return }
+            emitStatus(.failed("Failed to load index: \(error.localizedDescription)"))
+        }
+
+        await performCrawlAndSync(generation: generation)
+    }
+
+    public func reindexNow() async {
+        let generation = beginNewGeneration(cancelRescan: false)
+        await performCrawlAndSync(generation: generation)
+    }
+
+    public func stop() {
+        let resources = lock.withLock { () -> (FSEventsWatcher?, Task<Void, Never>?, Task<Void, Never>?) in
+            lifecycleGeneration &+= 1
+            let currentWatcher = watcher
+            let currentEmbedTask = embedTask
+            let currentRescanTask = rescanTask
+            watcher = nil
+            embedTask = nil
+            rescanTask = nil
+            return (currentWatcher, currentEmbedTask, currentRescanTask)
+        }
+        resources.0?.stop()
+        resources.1?.cancel()
+        resources.2?.cancel()
+    }
+
+    public func search(_ rawQuery: String, limit: Int = 25) async -> SearchResponse {
+        let startNanos = DispatchTime.now().uptimeNanoseconds
+        let query = ParsedQuery(rawQuery)
+        let extras = lock.withLock { extraSources }
+
+        let matches: [SearchMatch]
+        if extras.isEmpty {
+            matches = await primarySource.search(query: query, limit: limit)
+        } else {
+            let sources: [any SearchSource] = [primarySource] + extras
+            let sourceResults = await withTaskGroup(of: [SearchMatch].self) { group in
+                for source in sources {
+                    group.addTask {
+                        await source.search(query: query, limit: limit)
+                    }
+                }
+                var collected: [[SearchMatch]] = []
+                collected.reserveCapacity(sources.count)
+                for await result in group {
+                    collected.append(result)
+                }
+                return collected
+            }
+            matches = HybridRanker.merge(
+                sourceMatches: sourceResults,
+                limit: limit,
+                kindFilter: query.kindFilter
+            )
+        }
+
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNanos) / 1_000_000.0
+        return SearchResponse(
+            query: rawQuery,
+            matches: matches,
+            elapsedMilliseconds: elapsedMs,
+            totalIndexed: trigramIndex.count,
+            vectorIndexed: vectorIndex.count
+        )
+    }
+
+    public func recordSelection(query: String, item: IndexedItem) {
+        try? database.recordSelection(
+            queryPrefix: ParsedQuery(query).lowercase,
+            itemPath: item.path
+        )
+    }
+
+    public func indexItemsImmediately(_ items: [IndexedItem], embedSynchronously: Bool = false) throws {
+        let saved = try database.replaceAllItems(items)
+        trigramIndex.rebuild(items: saved)
+
+        let idMap = Self.buildPathToIDMap(from: saved)
+        lock.withLock {
+            pathToItemID = idMap
+        }
+
+        if embedSynchronously {
+            var vectorEntries: [(itemID: Int64, vector: [Float])] = []
+            vectorEntries.reserveCapacity(saved.count)
+            for item in saved {
+                let extracted = documentExtractor.extract(from: item)
+                if let vector = embedder.embed(weightedTerms: extracted.weightedTerms) {
+                    vectorEntries.append((itemID: item.id, vector: vector))
+                }
+            }
+            if !vectorEntries.isEmpty {
+                let persistedIDs = try database.upsertVectors(vectorEntries, modelID: embedder.modelID)
+                let persistedEntries = persistedIDs.count == vectorEntries.count
+                    ? vectorEntries
+                    : vectorEntries.filter { persistedIDs.contains($0.itemID) }
+                vectorIndex.rebuild(entries: persistedEntries)
+            } else {
+                vectorIndex.rebuild(entries: [])
+            }
+            try? database.setMeta(Self.metaEmbedderIDKey, value: embedder.modelID)
+        } else {
+            let validIDs = Set(saved.map(\.id))
+            let cachedVectors = (try? database.loadVectors(
+                modelID: embedder.modelID,
+                dimension: embedder.dimension
+            )) ?? []
+            vectorIndex.rebuild(entries: cachedVectors.filter { validIDs.contains($0.itemID) })
+        }
+
+        emitStatus(.idle(totalItems: trigramIndex.count, vectorItems: vectorIndex.count))
+    }
+
+    // MARK: - Crawl & Sync
+
+    private func beginNewGeneration(cancelRescan: Bool) -> UInt64 {
+        let resources = lock.withLock { () -> (UInt64, FSEventsWatcher?, Task<Void, Never>?, Task<Void, Never>?) in
+            lifecycleGeneration &+= 1
+            let generation = lifecycleGeneration
+            let oldWatcher = watcher
+            let oldEmbed = embedTask
+            let oldRescan = cancelRescan ? rescanTask : nil
+            watcher = nil
+            embedTask = nil
+            if cancelRescan {
+                rescanTask = nil
+            }
+            return (generation, oldWatcher, oldEmbed, oldRescan)
+        }
+        resources.1?.stop()
+        resources.2?.cancel()
+        resources.3?.cancel()
+        return resources.0
+    }
+
+    private func isCurrent(_ generation: UInt64) -> Bool {
+        lock.withLock { lifecycleGeneration == generation }
+    }
+
+    private func emitStatus(_ newStatus: IndexStatus) {
+        let handler = lock.withLock { () -> (@Sendable (IndexStatus) -> Void)? in
+            status = newStatus
+            return statusHandler
+        }
+        handler?(newStatus)
+    }
+
+    private func performCrawlAndSync(generation: UInt64) async {
+        guard isCurrent(generation), !Task.isCancelled else { return }
+
+        let preCrawlEventID = FSEventsWatcher.currentSystemEventID()
+        emitStatus(.crawling(discovered: 0))
+
+        let crawler = APFSCrawler(config: config)
+        let onProgress: @Sendable (Int) -> Void = { [weak self] discovered in
+            guard let self, self.isCurrent(generation) else { return }
+            self.emitStatus(.crawling(discovered: discovered))
+        }
+        let shouldCancel: @Sendable () -> Bool = { [weak self] in
+            Task.isCancelled || self?.isCurrent(generation) != true
+        }
+        let crawlTask = Task.detached(priority: .utility) { () -> APFSCrawler.CrawlResult in
+            crawler.crawl(onProgress: onProgress, shouldCancel: shouldCancel)
+        }
+
+        let crawlResult = await withTaskCancellationHandler {
+            await crawlTask.value
+        } onCancel: {
+            crawlTask.cancel()
+        }
+
+        guard isCurrent(generation), !Task.isCancelled else { return }
+
+        // Serialize the full-sync DB + index swap on `eventQueue` against incremental FSEvents batches.
+        let syncOutcome: Result<Void, Error>? = await withCheckedContinuation { continuation in
+            eventQueue.async { [weak self] in
+                guard let self, self.isCurrent(generation) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+
+                do {
+                    let syncedItems = try self.database.replaceAllItems(crawlResult.items)
+                    guard self.isCurrent(generation) else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+
+                    // Load vectors before rebuilding `trigramIndex` so any DB error leaves
+                    // in-memory indexes consistent rather than half-swapped.
+                    let liveVectors = try self.database.loadVectors(
+                        modelID: self.embedder.modelID,
+                        dimension: self.embedder.dimension
+                    )
+                    guard self.isCurrent(generation) else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+
+                    try self.database.setMeta(Self.metaFSEventIDKey, value: String(preCrawlEventID))
+                    try self.database.setMeta(Self.metaEmbedderIDKey, value: self.embedder.modelID)
+
+                    let idMap = Self.buildPathToIDMap(from: syncedItems)
+                    let validIDs = Set(syncedItems.map(\.id))
+
+                    self.trigramIndex.rebuild(items: syncedItems)
+                    self.vectorIndex.rebuild(entries: liveVectors.filter { validIDs.contains($0.itemID) })
+                    self.lock.withLock {
+                        self.pathToItemID = idMap
+                        self.lastInaccessibleRoots = crawlResult.inaccessibleRoots
+                    }
+                    continuation.resume(returning: .success(()))
+                } catch {
+                    continuation.resume(returning: .failure(error))
+                }
+            }
+        }
+
+        switch syncOutcome {
+        case .success:
+            break
+        case let .failure(error):
+            guard isCurrent(generation) else { return }
+            emitStatus(.failed("Failed to sync index: \(error.localizedDescription)"))
+            return
+        case nil:
+            return
+        }
+
+        guard isCurrent(generation), !Task.isCancelled else { return }
+
+        let watcherStarted = startWatcher(sinceEventID: preCrawlEventID, generation: generation)
+
+        if config.enableVectorSearch {
+            launchBackgroundEmbedding(generation: generation)
+        }
+
+        if watcherStarted {
+            emitStatus(
+                .watching(
+                    totalItems: trigramIndex.count,
+                    vectorItems: vectorIndex.count,
+                    inaccessibleRoots: crawlResult.inaccessibleRoots
+                )
+            )
+        } else {
+            emitStatus(.failed("Failed to start filesystem watcher."))
+        }
+    }
+
+    private func startWatcher(sinceEventID: UInt64, generation: UInt64) -> Bool {
+        let newWatcher = FSEventsWatcher(
+            roots: config.roots,
+            sinceEventID: sinceEventID
+        ) { [weak self] batch in
+            guard let self else { return }
+            self.eventQueue.async {
+                self.handleFileSystemBatch(batch, generation: generation)
+            }
+        }
+
+        guard isCurrent(generation) else { return false }
+        guard newWatcher.start() else { return false }
+
+        let installed = lock.withLock { () -> Bool in
+            guard lifecycleGeneration == generation else { return false }
+            watcher = newWatcher
+            return true
+        }
+        if !installed {
+            newWatcher.stop()
+            return false
+        }
+        return true
+    }
+
+    // MARK: - Incremental FSEvents Updates
+
+    private func handleFileSystemBatch(_ batch: FileSystemBatch, generation: UInt64) {
+        guard isCurrent(generation) else { return }
+
+        if batch.requiresFullRescan {
+            triggerFullRescan(generation: generation)
+            return
+        }
+
+        var didMutate = false
+
+        let rescanDirs = pruneNestedDirectories(
+            batch.rescanDirectoryPaths.map(logicalPath(for:))
+        )
+        for dirPath in rescanDirs {
+            guard isCurrent(generation) else { return }
+            rescanDirectory(dirPath, generation: generation)
+            didMutate = true
+        }
+
+        var pathsToDelete: [String] = []
+        var itemsToUpsert: [IndexedItem] = []
+
+        for rawPath in batch.changedPaths {
+            guard isCurrent(generation) else { return }
+            let mapped = logicalPath(for: rawPath)
+            if isCovered(mapped, byDirectories: rescanDirs) {
+                continue
+            }
+
+            switch evaluatePath(mapped) {
+            case .ignore:
+                continue
+            case let .remove(path):
+                pathsToDelete.append(path)
+            case let .upsert(item):
+                itemsToUpsert.append(item)
+            }
+        }
+
+        if !pathsToDelete.isEmpty {
+            guard isCurrent(generation) else { return }
+            let uniqueDeletes = Array(Set(pathsToDelete))
+            try? database.deleteItems(paths: uniqueDeletes)
+            guard isCurrent(generation) else { return }
+            var removedIDs: [Int64] = []
+            lock.withLock {
+                for path in uniqueDeletes {
+                    if let removedID = pathToItemID.removeValue(forKey: path) {
+                        removedIDs.append(removedID)
+                    }
+                }
+            }
+            for path in uniqueDeletes {
+                trigramIndex.remove(path: path)
+            }
+            if !removedIDs.isEmpty {
+                vectorIndex.removeBatch(removedIDs)
+            }
+            didMutate = true
+        }
+
+        if !itemsToUpsert.isEmpty {
+            guard isCurrent(generation) else { return }
+            let cappedItems = filterForMaxIndexedItems(itemsToUpsert)
+            if !cappedItems.isEmpty,
+               let saved = try? database.upsertItems(cappedItems),
+               !saved.isEmpty
+            {
+                guard isCurrent(generation) else { return }
+                upsertIntoIndexes(saved, generation: generation)
+                didMutate = true
+            }
+        }
+
+        if batch.latestEventID > 0, isCurrent(generation) {
+            try? database.setMeta(Self.metaFSEventIDKey, value: String(batch.latestEventID))
+        }
+
+        if didMutate, isCurrent(generation) {
+            let inaccessible = lock.withLock { lastInaccessibleRoots }
+            emitStatus(
+                .watching(
+                    totalItems: trigramIndex.count,
+                    vectorItems: vectorIndex.count,
+                    inaccessibleRoots: inaccessible
+                )
+            )
+        }
+    }
+
+    private func triggerFullRescan(generation: UInt64) {
+        lock.withLock {
+            guard lifecycleGeneration == generation, rescanTask == nil else { return }
+            rescanTaskID &+= 1
+            let taskID = rescanTaskID
+            rescanTask = Task.detached(priority: .utility) { [weak self] in
+                guard let self else { return }
+                await self.reindexNow()
+                self.lock.withLock {
+                    if self.rescanTaskID == taskID {
+                        self.rescanTask = nil
+                    }
+                }
+            }
+        }
+    }
+
+    private func rescanDirectory(_ dirPath: String, generation: UInt64) {
+        guard isCurrent(generation) else { return }
+        let normalized = Self.normalizePath(dirPath)
+        guard !normalized.isEmpty else { return }
+
+        let prefixWithSlash = normalized == "/" ? "/" : normalized + "/"
+        let isRootDirectory = normalizedRoots.contains(normalized)
+
+        // Delete existing subtree from SQLite.
+        try? database.deleteItems(withPathPrefix: prefixWithSlash)
+        if !isRootDirectory {
+            guard isCurrent(generation) else { return }
+            try? database.deleteItems(paths: [normalized])
+        }
+
+        guard isCurrent(generation) else { return }
+
+        // Remove matching entries from in-memory trigram and vector indexes.
+        var removedPaths: [String] = []
+        var removedIDs: [Int64] = []
+        lock.withLock {
+            for (path, id) in pathToItemID {
+                if path.hasPrefix(prefixWithSlash) || (!isRootDirectory && path == normalized) {
+                    removedPaths.append(path)
+                    removedIDs.append(id)
+                }
+            }
+            for path in removedPaths {
+                pathToItemID.removeValue(forKey: path)
+            }
+        }
+        for path in removedPaths {
+            trigramIndex.remove(path: path)
+        }
+        if !removedIDs.isEmpty {
+            vectorIndex.removeBatch(removedIDs)
+        }
+
+        guard isCurrent(generation) else { return }
+
+        // Check whether the directory itself is still present and within configured bounds.
+        guard let root = matchingRoot(for: normalized) else { return }
+        guard !isPathExcluded(normalized) else { return }
+        guard !hasExcludedOrOpaqueAncestor(path: normalized, root: root, includeSelf: false) else {
+            return
+        }
+
+        var st = stat()
+        guard lstat(normalized, &st) == 0 else { return }
+
+        let relativeDepth = relativeDepthFromRoot(path: normalized, root: root)
+        let fileType = st.st_mode & S_IFMT
+
+        guard !isExcluded(path: normalized, isDirectory: fileType == S_IFDIR) else { return }
+
+        var itemsToUpsert: [IndexedItem] = []
+
+        if !isRootDirectory {
+            switch evaluatePath(normalized) {
+            case let .upsert(selfItem):
+                itemsToUpsert.append(selfItem)
+            case .remove, .ignore:
+                break
+            }
+        }
+
+        let dirName = Self.lastPathComponent(of: normalized)
+        let dirExt = Self.lowercaseExtension(of: dirName)
+        let isOpaque = Self.opaqueBundleExtensions.contains(dirExt)
+
+        if fileType == S_IFDIR && !isOpaque && !config.excludedDirectoryNames.contains(dirName) {
+            let remainingDepth: Int?
+            if isRootDirectory {
+                remainingDepth = config.maxDepth
+            } else if let relativeDepth {
+                let nextDepth = config.maxDepth - (relativeDepth + 1)
+                remainingDepth = nextDepth >= 0 ? nextDepth : nil
+            } else {
+                remainingDepth = nil
+            }
+
+            if let remainingDepth {
+                let crawler = APFSCrawler(config: config)
+                let crawled = crawler.crawlDirectory(
+                    at: normalized,
+                    maxDepth: remainingDepth,
+                    shouldCancel: { [weak self] in self?.isCurrent(generation) != true }
+                )
+                itemsToUpsert.append(contentsOf: crawled)
+            }
+        }
+
+        guard isCurrent(generation), !itemsToUpsert.isEmpty else { return }
+
+        let cappedItems = filterForMaxIndexedItems(itemsToUpsert)
+        guard !cappedItems.isEmpty else { return }
+
+        if let saved = try? database.upsertItems(cappedItems), !saved.isEmpty {
+            guard isCurrent(generation) else { return }
+            upsertIntoIndexes(saved, generation: generation)
+        }
+    }
+
+    private func filterForMaxIndexedItems(_ items: [IndexedItem]) -> [IndexedItem] {
+        let maxItems = config.maxIndexedItems
+        guard maxItems > 0 else { return [] }
+
+        var deduped: [String: IndexedItem] = [:]
+        deduped.reserveCapacity(items.count)
+        for item in items {
+            deduped[item.path] = item
+        }
+
+        return lock.withLock {
+            var currentCount = pathToItemID.count
+            var allowed: [IndexedItem] = []
+            allowed.reserveCapacity(deduped.count)
+            for item in deduped.values {
+                if pathToItemID[item.path] != nil {
+                    allowed.append(item)
+                } else if currentCount < maxItems {
+                    allowed.append(item)
+                    currentCount += 1
+                }
+            }
+            return allowed
+        }
+    }
+
+    private func upsertIntoIndexes(_ saved: [IndexedItem], generation: UInt64) {
+        guard isCurrent(generation) else { return }
+
+        for item in saved {
+            trigramIndex.upsert(item: item)
+        }
+        lock.withLock {
+            for item in saved {
+                pathToItemID[item.path] = item.id
+            }
+        }
+
+        guard config.enableVectorSearch else {
+            vectorIndex.removeBatch(saved.map(\.id))
+            return
+        }
+
+        var vectorEntries: [(itemID: Int64, vector: [Float])] = []
+        var staleIDs: [Int64] = []
+        vectorEntries.reserveCapacity(saved.count)
+        for item in saved {
+            let extracted = documentExtractor.extract(from: item)
+            if let vector = embedder.embed(weightedTerms: extracted.weightedTerms) {
+                vectorEntries.append((itemID: item.id, vector: vector))
+            } else {
+                staleIDs.append(item.id)
+            }
+        }
+        if !staleIDs.isEmpty {
+            vectorIndex.removeBatch(staleIDs)
+        }
+        if !vectorEntries.isEmpty {
+            guard isCurrent(generation) else { return }
+            do {
+                let persistedIDs = try database.upsertVectors(vectorEntries, modelID: embedder.modelID)
+                guard isCurrent(generation) else { return }
+                let persistedEntries = persistedIDs.count == vectorEntries.count
+                    ? vectorEntries
+                    : vectorEntries.filter { persistedIDs.contains($0.itemID) }
+                if !persistedEntries.isEmpty {
+                    vectorIndex.upsertBatch(persistedEntries)
+                }
+                if persistedIDs.count < vectorEntries.count {
+                    let unpersistedIDs = vectorEntries.compactMap {
+                        persistedIDs.contains($0.itemID) ? nil : $0.itemID
+                    }
+                    if !unpersistedIDs.isEmpty {
+                        vectorIndex.removeBatch(unpersistedIDs)
+                    }
+                }
+            } catch {
+                vectorIndex.removeBatch(vectorEntries.map(\.itemID))
+            }
+        }
+    }
+
+    // MARK: - Background Embedding
+
+    private func launchBackgroundEmbedding(generation: UInt64) {
+        let task = Task.detached(priority: .background) { [weak self] in
+            guard let self else { return }
+            guard !Task.isCancelled, self.isCurrent(generation) else { return }
+
+            let missingIDs = (try? self.database.itemIDsMissingVectors(
+                modelID: self.embedder.modelID
+            )) ?? []
+            guard !missingIDs.isEmpty else { return }
+
+            self.vectorIndex.reserveCapacity(minimumRows: self.trigramIndex.count)
+
+            let total = missingIDs.count
+            var completed = 0
+            self.emitStatus(.embedding(completed: 0, total: total))
+
+            var index = 0
+            while index < total {
+                guard !Task.isCancelled, self.isCurrent(generation) else { return }
+
+                let end = min(index + Self.embeddingBatchSize, total)
+                let batchIDs = Array(missingIDs[index..<end])
+                let resolvedItems = self.trigramIndex.items(forIDs: batchIDs)
+                var batchVectors: [(itemID: Int64, vector: [Float])] = []
+                batchVectors.reserveCapacity(batchIDs.count)
+
+                for itemID in batchIDs {
+                    guard let item = resolvedItems[itemID] else { continue }
+                    let extracted = self.documentExtractor.extract(from: item)
+                    if let vector = self.embedder.embed(weightedTerms: extracted.weightedTerms) {
+                        batchVectors.append((itemID: itemID, vector: vector))
+                    }
+                }
+
+                guard !Task.isCancelled, self.isCurrent(generation) else { return }
+
+                if !batchVectors.isEmpty {
+                    do {
+                        let persistedIDs = try self.database.upsertVectors(
+                            batchVectors,
+                            modelID: self.embedder.modelID
+                        )
+                        guard !Task.isCancelled, self.isCurrent(generation) else { return }
+                        let persistedEntries = persistedIDs.count == batchVectors.count
+                            ? batchVectors
+                            : batchVectors.filter { persistedIDs.contains($0.itemID) }
+                        if !persistedEntries.isEmpty {
+                            self.vectorIndex.upsertBatch(persistedEntries)
+                        }
+                    } catch {
+                        // Do not push unpersisted vectors into VectorIndex.
+                    }
+                }
+
+                completed = end
+                index = end
+                self.emitStatus(.embedding(completed: completed, total: total))
+
+                await Task.yield()
+            }
+
+            guard !Task.isCancelled, self.isCurrent(generation) else { return }
+            let (isWatching, inaccessible) = self.lock.withLock {
+                (self.watcher != nil, self.lastInaccessibleRoots)
+            }
+            if isWatching {
+                self.emitStatus(
+                    .watching(
+                        totalItems: self.trigramIndex.count,
+                        vectorItems: self.vectorIndex.count,
+                        inaccessibleRoots: inaccessible
+                    )
+                )
+            }
+        }
+
+        let previous = lock.withLock { () -> Task<Void, Never>? in
+            guard lifecycleGeneration == generation else { return task }
+            let old = embedTask
+            embedTask = task
+            return old
+        }
+        previous?.cancel()
+    }
+
+    // MARK: - Path Evaluation Helpers
+
+    private enum PathEvaluation {
+        case ignore
+        case remove(String)
+        case upsert(IndexedItem)
+    }
+
+    private func evaluatePath(_ rawPath: String) -> PathEvaluation {
+        let normalized = Self.normalizePath(rawPath)
+        guard !normalized.isEmpty else { return .ignore }
+        guard let root = matchingRoot(for: normalized) else { return .ignore }
+
+        // Never treat a directory root itself as a removable/indexed entry.
+        let rootExt = Self.lowercaseExtension(of: Self.lastPathComponent(of: root))
+        if normalized == root && rootExt != "app" {
+            return .ignore
+        }
+
+        let name = Self.lastPathComponent(of: normalized)
+        if Self.ignoredEntryNames.contains(name) || isPathExcluded(normalized) {
+            return .remove(normalized)
+        }
+
+        if hasExcludedOrOpaqueAncestor(path: normalized, root: root, includeSelf: false) {
+            return .remove(normalized)
+        }
+
+        if normalized != root,
+           let depth = relativeDepthFromRoot(path: normalized, root: root),
+           depth > config.maxDepth
+        {
+            return .remove(normalized)
+        }
+
+        var st = stat()
+        guard lstat(normalized, &st) == 0 else {
+            return .remove(normalized)
+        }
+
+        let fileType = st.st_mode & S_IFMT
+        if isExcluded(path: normalized, isDirectory: fileType == S_IFDIR) {
+            return .remove(normalized)
+        }
+        let ext = Self.lowercaseExtension(of: name)
+
+        switch fileType {
+        case S_IFREG:
+            return .upsert(
+                IndexedItem(
+                    path: normalized,
+                    name: name,
+                    kind: .file,
+                    modifiedAt: Self.unixTimestamp(from: st.st_mtimespec),
+                    size: Int64(max(0, st.st_size))
+                )
+            )
+        case S_IFDIR:
+            if ext == "app" {
+                let parentName = Self.lastPathComponent(of: Self.parentDirectory(of: normalized))
+                return .upsert(
+                    Self.makeApplicationItem(
+                        path: normalized,
+                        bundleName: name,
+                        parentName: parentName,
+                        modifiedAt: Self.unixTimestamp(from: st.st_mtimespec)
+                    )
+                )
+            }
+            return .upsert(
+                IndexedItem(
+                    path: normalized,
+                    name: name,
+                    kind: .folder,
+                    modifiedAt: Self.unixTimestamp(from: st.st_mtimespec),
+                    size: 0
+                )
+            )
+        case S_IFLNK:
+            guard ext == "app" else { return .remove(normalized) }
+            var targetStat = stat()
+            guard stat(normalized, &targetStat) == 0,
+                  (targetStat.st_mode & S_IFMT) == S_IFDIR
+            else {
+                return .remove(normalized)
+            }
+            let parentName = Self.lastPathComponent(of: Self.parentDirectory(of: normalized))
+            return .upsert(
+                Self.makeApplicationItem(
+                    path: normalized,
+                    bundleName: name,
+                    parentName: parentName,
+                    modifiedAt: Self.unixTimestamp(from: targetStat.st_mtimespec)
+                )
+            )
+        default:
+            return .remove(normalized)
+        }
+    }
+
+    private func logicalPath(for rawPath: String) -> String {
+        let normalized = Self.normalizePath(rawPath)
+        for mapping in rootMappings {
+            if normalized == mapping.canonical {
+                return mapping.logical
+            }
+            let prefix = mapping.canonical == "/" ? "/" : mapping.canonical + "/"
+            if normalized.hasPrefix(prefix) {
+                let suffix = normalized.dropFirst(mapping.canonical.count)
+                return mapping.logical + suffix
+            }
+        }
+        return normalized
+    }
+
+    private func matchingRoot(for normalizedPath: String) -> String? {
+        var best: String?
+        for root in normalizedRoots {
+            let matches: Bool
+            if root == "/" {
+                matches = normalizedPath.hasPrefix("/")
+            } else {
+                matches = normalizedPath == root || normalizedPath.hasPrefix(root + "/")
+            }
+            if matches, (best?.count ?? -1) < root.count {
+                best = root
+            }
+        }
+        return best
+    }
+
+    private func isExcluded(path: String, isDirectory: Bool) -> Bool {
+        if isPathExcluded(path) {
+            return true
+        }
+        if isDirectory && config.excludedDirectoryNames.contains(Self.lastPathComponent(of: path)) {
+            return true
+        }
+        return false
+    }
+
+    private func isPathExcluded(_ normalizedPath: String) -> Bool {
+        for prefix in normalizedExcludedPrefixes {
+            if normalizedPath == prefix.exact || normalizedPath.hasPrefix(prefix.withSlash) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func hasExcludedOrOpaqueAncestor(path: String, root: String, includeSelf: Bool) -> Bool {
+        guard path != root else { return false }
+        let startIndex = root == "/" ? path.index(after: path.startIndex) : path.index(path.startIndex, offsetBy: root.count + 1)
+        let components = path[startIndex...].split(separator: "/").map(String.init)
+        let limit = includeSelf ? components.count : max(0, components.count - 1)
+        for idx in 0..<limit {
+            let component = components[idx]
+            if config.excludedDirectoryNames.contains(component) {
+                return true
+            }
+            let ext = Self.lowercaseExtension(of: component)
+            if Self.opaqueBundleExtensions.contains(ext) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func relativeDepthFromRoot(path: String, root: String) -> Int? {
+        guard path != root else { return nil }
+        let prefixCount = root == "/" ? 1 : root.count + 1
+        guard path.count > prefixCount else { return nil }
+        let relative = path[path.index(path.startIndex, offsetBy: prefixCount)...]
+        let componentCount = relative.split(separator: "/").count
+        return componentCount > 0 ? componentCount - 1 : nil
+    }
+
+    private func pruneNestedDirectories(_ paths: [String]) -> [String] {
+        let uniqueSorted = Array(Set(paths.map(Self.normalizePath).filter { !$0.isEmpty }))
+            .sorted { $0.count < $1.count }
+        var kept: [String] = []
+        for path in uniqueSorted {
+            if isCovered(path, byDirectories: kept) {
+                continue
+            }
+            kept.append(path)
+        }
+        return kept
+    }
+
+    private func isCovered(_ path: String, byDirectories dirs: [String]) -> Bool {
+        for dir in dirs {
+            if path == dir {
+                return true
+            }
+            let prefix = dir == "/" ? "/" : dir + "/"
+            if path.hasPrefix(prefix) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func buildPathToIDMap(from items: [IndexedItem]) -> [String: Int64] {
+        var map: [String: Int64] = [:]
+        map.reserveCapacity(items.count)
+        for item in items {
+            map[item.path] = item.id
+        }
+        return map
+    }
+
+    private static func makeApplicationItem(
+        path: String,
+        bundleName: String,
+        parentName: String,
+        modifiedAt: Double
+    ) -> IndexedItem {
+        let displayName: String
+        if bundleName.count > 4 && bundleName.lowercased().hasSuffix(".app") {
+            displayName = String(bundleName.dropLast(4))
+        } else {
+            displayName = bundleName
+        }
+        let lowercaseName = displayName.lowercased()
+        let lowercasePath = path.lowercased()
+        let charMask =
+            PathTokenizer.charMask(for: lowercaseName)
+            | PathTokenizer.charMask(for: lowercasePath)
+
+        return IndexedItem(
+            id: 0,
+            path: path,
+            name: displayName,
+            lowercaseName: lowercaseName,
+            lowercasePath: lowercasePath,
+            parentName: parentName,
+            ext: "app",
+            kind: .application,
+            modifiedAt: modifiedAt,
+            size: 0,
+            charMask: charMask
+        )
+    }
+
+    private static func unixTimestamp(from ts: timespec) -> Double {
+        Double(ts.tv_sec) + Double(ts.tv_nsec) / 1_000_000_000.0
+    }
+
+    private static func normalizePath(_ path: String) -> String {
+        guard !path.isEmpty else { return "" }
+        var end = path.endIndex
+        while end > path.index(after: path.startIndex) && path[path.index(before: end)] == "/" {
+            end = path.index(before: end)
+        }
+        return String(path[path.startIndex..<end])
+    }
+
+    private static func canonicalPath(for path: String) -> String? {
+        guard let resolved = realpath(path, nil) else {
+            return nil
+        }
+        defer { free(resolved) }
+        return normalizePath(String(cString: resolved))
+    }
+
+    private static func lastPathComponent(of path: String) -> String {
+        guard !path.isEmpty, path != "/" else { return "" }
+        guard let slashIndex = path.lastIndex(of: "/") else {
+            return path
+        }
+        let nameStart = path.index(after: slashIndex)
+        guard nameStart < path.endIndex else { return "" }
+        return String(path[nameStart...])
+    }
+
+    private static func parentDirectory(of path: String) -> String {
+        guard !path.isEmpty, path != "/" else { return "" }
+        guard let slashIndex = path.lastIndex(of: "/") else {
+            return ""
+        }
+        if slashIndex == path.startIndex {
+            return "/"
+        }
+        return String(path[path.startIndex..<slashIndex])
+    }
+
+    private static func lowercaseExtension(of name: String) -> String {
+        guard let dotIndex = name.lastIndex(of: "."), dotIndex > name.startIndex else {
+            return ""
+        }
+        let extStart = name.index(after: dotIndex)
+        guard extStart < name.endIndex else {
+            return ""
+        }
+        return name[extStart...].lowercased()
+    }
+}

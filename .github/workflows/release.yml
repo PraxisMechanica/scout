@@ -1,0 +1,213 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version override (without leading v, e.g. 0.1.0)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release:
+    name: Build, Sign, and Publish Release
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run release test suite
+        run: ./scripts/test.sh --release
+
+      - name: Derive release version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_VERSION" ]]; then
+            VERSION="${INPUT_VERSION#v}"
+          elif [[ "$REF_TYPE" == "tag" ]]; then
+            VERSION="${REF_NAME#v}"
+          else
+            VERSION="0.1.0"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Release version: $VERSION"
+
+      - name: Check signing secrets
+        id: signing
+        env:
+          DEVELOPER_ID_CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
+          DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+          DEVELOPER_ID_NAME: ${{ secrets.DEVELOPER_ID_NAME }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$DEVELOPER_ID_CERT_P12" ]]; then
+            if [[ -z "$DEVELOPER_ID_CERT_PASSWORD" || -z "$DEVELOPER_ID_NAME" ]]; then
+              echo "::error::DEVELOPER_ID_CERT_P12 is set, so DEVELOPER_ID_CERT_PASSWORD and DEVELOPER_ID_NAME must also be set."
+              exit 1
+            fi
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::DEVELOPER_ID_CERT_P12 not set; building ad-hoc signed release artifacts."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Import Developer ID certificate into temporary keychain
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          DEVELOPER_ID_CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
+          DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          KEYCHAIN_PATH="$RUNNER_TEMP/scout-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          CERT_PATH="$RUNNER_TEMP/developer-id.p12"
+
+          echo "TEMP_KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+          echo "TEMP_CERT_PATH=$CERT_PATH" >> "$GITHUB_ENV"
+
+          printf '%s' "$DEVELOPER_ID_CERT_P12" | base64 --decode > "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          security import "$CERT_PATH" \
+            -P "$DEVELOPER_ID_CERT_PASSWORD" \
+            -A -t cert -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASS" \
+            "$KEYCHAIN_PATH"
+
+          # Prepend temporary keychain while preserving existing search list.
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line#\"}"
+            line="${line%\"}"
+            if [[ -n "$line" ]]; then
+              EXISTING_KEYCHAINS+=("$line")
+            fi
+          done < <(security list-keychains -d user)
+
+          security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
+          rm -f "$CERT_PATH"
+
+      - name: Build and sign universal bundle, DMG, and ZIP
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BUILD_NUMBER: ${{ github.run_number }}
+          SIGNING_ENABLED: ${{ steps.signing.outputs.enabled }}
+          DEVELOPER_ID_NAME: ${{ secrets.DEVELOPER_ID_NAME }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/scout-release"
+          mkdir -p "$OUT_DIR"
+          echo "RELEASE_OUT_DIR=$OUT_DIR" >> "$GITHUB_ENV"
+
+          if [[ "$SIGNING_ENABLED" == "true" ]]; then
+            ./scripts/bundle.sh \
+              --out "$OUT_DIR" \
+              --version "$VERSION" \
+              --build "$BUILD_NUMBER" \
+              --universal \
+              --dmg \
+              --zip \
+              --sign "$DEVELOPER_ID_NAME"
+          else
+            ./scripts/bundle.sh \
+              --out "$OUT_DIR" \
+              --version "$VERSION" \
+              --build "$BUILD_NUMBER" \
+              --universal \
+              --dmg \
+              --zip \
+              --sign -
+          fi
+
+      - name: Notarize and staple Scout.app and DMG
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          APP_PATH="$RELEASE_OUT_DIR/Scout.app"
+          ZIP_PATH="$RELEASE_OUT_DIR/Scout-${VERSION}-universal.zip"
+          DMG_PATH="$RELEASE_OUT_DIR/Scout-${VERSION}-universal.dmg"
+
+          if [[ -n "$APPLE_API_KEY_P8" && -n "$APPLE_API_KEY_ID" && -n "$APPLE_API_ISSUER" ]]; then
+            umask 077
+            KEY_FILE="$RUNNER_TEMP/AuthKey.p8"
+            echo "TEMP_NOTARY_KEY_PATH=$KEY_FILE" >> "$GITHUB_ENV"
+            printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$KEY_FILE"
+            export APPLE_API_KEY_PATH="$KEY_FILE"
+          elif [[ -z "$APPLE_ID" || -z "$APPLE_TEAM_ID" || -z "$APPLE_APP_PASSWORD" ]]; then
+            echo "::warning::Notarization secrets not configured; skipping notarization."
+            exit 0
+          fi
+
+          ./scripts/notarize.sh "$APP_PATH"
+
+          # Re-zip the stapled .app bundle so the release ZIP includes the ticket.
+          rm -f "$ZIP_PATH"
+          ditto -c -k --keepParent "$APP_PATH" "$ZIP_PATH"
+
+          ./scripts/notarize.sh "$DMG_PATH"
+
+      - name: Generate SHA256SUMS.txt
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd "$RELEASE_OUT_DIR"
+          shasum -a 256 "Scout-${VERSION}-universal.dmg" "Scout-${VERSION}-universal.zip" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            ${{ env.RELEASE_OUT_DIR }}/Scout-${{ steps.version.outputs.version }}-universal.dmg
+            ${{ env.RELEASE_OUT_DIR }}/Scout-${{ steps.version.outputs.version }}-universal.zip
+            ${{ env.RELEASE_OUT_DIR }}/SHA256SUMS.txt
+
+      - name: Clean up temporary keychain and key material
+        if: always()
+        run: |
+          set -euo pipefail
+          if [[ -n "${TEMP_KEYCHAIN_PATH:-}" && -f "${TEMP_KEYCHAIN_PATH}" ]]; then
+            security delete-keychain "$TEMP_KEYCHAIN_PATH" || rm -f "$TEMP_KEYCHAIN_PATH"
+          fi
+          if [[ -n "${TEMP_CERT_PATH:-}" && -f "${TEMP_CERT_PATH}" ]]; then
+            rm -f "$TEMP_CERT_PATH"
+          fi
+          if [[ -n "${TEMP_NOTARY_KEY_PATH:-}" && -f "${TEMP_NOTARY_KEY_PATH}" ]]; then
+            rm -f "$TEMP_NOTARY_KEY_PATH"
+          fi

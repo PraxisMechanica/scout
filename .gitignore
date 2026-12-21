@@ -1,0 +1,13 @@
+.DS_Store
+.build/
+.swiftpm/
+build/
+DerivedData/
+*.xcodeproj
+*.xcworkspace
+*.sqlite3*
+*.p12
+*.pem
+*.key
+*.cer
+*.log

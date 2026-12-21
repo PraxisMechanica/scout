@@ -1,0 +1,95 @@
+import Foundation
+
+public struct SearchConfig: Sendable {
+    public let roots: [String]
+    public let excludedDirectoryNames: Set<String>
+    public let excludedPathPrefixes: [String]
+    public let databasePath: String
+    public let maxDepth: Int
+    public let maxIndexedItems: Int
+    public let enableVectorSearch: Bool
+
+    public init(
+        roots: [String],
+        excludedDirectoryNames: Set<String>,
+        excludedPathPrefixes: [String],
+        databasePath: String,
+        maxDepth: Int,
+        maxIndexedItems: Int,
+        enableVectorSearch: Bool
+    ) {
+        self.roots = roots
+        self.excludedDirectoryNames = excludedDirectoryNames
+        self.excludedPathPrefixes = excludedPathPrefixes
+        self.databasePath = databasePath
+        self.maxDepth = maxDepth
+        self.maxIndexedItems = maxIndexedItems
+        self.enableVectorSearch = enableVectorSearch
+    }
+
+    public static func `default`() -> SearchConfig {
+        let fileManager = FileManager.default
+        let home = fileManager.homeDirectoryForCurrentUser.path
+
+        var roots = [
+            "/Applications",
+            "/System/Applications",
+        ]
+
+        let userApplications = "\(home)/Applications"
+        var isDirectory: ObjCBool = false
+        if fileManager.fileExists(atPath: userApplications, isDirectory: &isDirectory),
+            isDirectory.boolValue
+        {
+            roots.append(userApplications)
+        }
+
+        roots.append(home)
+
+        let excludedDirectoryNames: Set<String> = [
+            ".Trash",
+            ".git",
+            ".hg",
+            ".svn",
+            "node_modules",
+            "target",
+            ".build",
+            "DerivedData",
+            "Pods",
+            "venv",
+            ".venv",
+            "__pycache__",
+            ".cache",
+            ".npm",
+            ".cargo",
+            ".rustup",
+            ".gradle",
+            ".m2",
+            ".local",
+            ".ollama",
+            ".docker",
+            ".colima",
+            ".orbstack",
+            ".nvm",
+            ".pyenv",
+            ".rbenv",
+            ".swiftpm",
+        ]
+
+        let excludedPathPrefixes = [
+            "\(home)/Library",
+        ]
+
+        let databasePath = "\(home)/Library/Application Support/Scout/index.sqlite3"
+
+        return SearchConfig(
+            roots: roots,
+            excludedDirectoryNames: excludedDirectoryNames,
+            excludedPathPrefixes: excludedPathPrefixes,
+            databasePath: databasePath,
+            maxDepth: 10,
+            maxIndexedItems: 250_000,
+            enableVectorSearch: true
+        )
+    }
+}
