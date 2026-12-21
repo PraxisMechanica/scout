@@ -337,4 +337,122 @@ struct SyntheticFileSystemTests {
         #expect(!afterStopResp.matches.contains { $0.item.path == postStopPath })
         #expect(!Set(try engine.database.loadAllItems().map(\.path)).contains(postStopPath))
     }
+
+    private func makeTempDatabasePath() -> String {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("scout-warm-restart-\(UUID().uuidString).sqlite")
+            .path
+    }
+
+    private func removeTempDatabaseFiles(at path: String) {
+        let fileManager = FileManager.default
+        for suffix in ["", "-wal", "-shm"] {
+            try? fileManager.removeItem(atPath: path + suffix)
+        }
+    }
+
+    @Test("Warm restart skips full crawl and replays missed filesystem mutations")
+    func warmRestartSkipsFullCrawlAndReplaysMissedMutations() async throws {
+        let dbPath = makeTempDatabasePath()
+        defer { removeTempDatabaseFiles(at: dbPath) }
+
+        let (config, fileSystem) = SyntheticDriveFixture.anonymousMacDrive(databasePath: dbPath)
+
+        // Start Engine 1, wait until fully indexed & vectorized, then stop.
+        let engine1 = try SearchEngine(
+            config: config,
+            crawler: fileSystem,
+            watcherFactory: fileSystem
+        )
+        await engine1.start()
+        _ = try #require(await waitForWatchingWithVectors(engine1))
+        #expect(fileSystem.crawlCallCount == 1)
+        engine1.stop()
+
+        // Mutate the synthetic drive while Scout is stopped.
+        let offlineAddedPath = "/Users/demo/Documents/Finance/Offline_Added_Budget.xlsx"
+        let offlineRemovedPath = "/Users/demo/Downloads/Design_Spec_v2.pdf"
+        fileSystem.addFile(at: offlineAddedPath, size: 32_768, modifiedAt: 1_765_300_000)
+        fileSystem.removePath(offlineRemovedPath)
+
+        // Start Engine 2 against the same SQLite database and synthetic filesystem.
+        let engine2 = try SearchEngine(
+            config: config,
+            crawler: fileSystem,
+            watcherFactory: fileSystem
+        )
+        defer { engine2.stop() }
+        await engine2.start()
+
+        let caughtUp = await waitUntil {
+            guard case let .watching(totalItems, vectorItems, _) = engine2.currentStatus,
+                  totalItems > 0,
+                  vectorItems == totalItems
+            else {
+                return false
+            }
+            let addedResp = await engine2.search("Offline_Added_Budget", limit: 10)
+            let removedResp = await engine2.search("Design_Spec_v2.pdf", limit: 10)
+            let addedFound = addedResp.matches.first?.item.path == offlineAddedPath
+            let removedGone = !removedResp.matches.contains { $0.item.path == offlineRemovedPath }
+            return addedFound && removedGone
+        }
+        #expect(caughtUp)
+        #expect(fileSystem.crawlCallCount == 1)
+
+        // Verify lexical hit and vectorization of the offline-added file.
+        let lexicalAdded = await engine2.search("Offline_Added_Budget", limit: 10)
+        #expect(lexicalAdded.matches.first?.item.path == offlineAddedPath)
+
+        let semanticAdded = await engine2.search("finances", limit: 20)
+        let semanticMatch = try #require(semanticAdded.matches.first { $0.item.path == offlineAddedPath })
+        #expect(semanticMatch.semanticScore > 0)
+
+        // Verify deleted file is gone from both search results and persistent DB.
+        let removedResp = await engine2.search("Design_Spec_v2.pdf", limit: 10)
+        #expect(!removedResp.matches.contains { $0.item.path == offlineRemovedPath })
+        let dbPaths = Set(try engine2.database.loadAllItems().map(\.path))
+        #expect(dbPaths.contains(offlineAddedPath))
+        #expect(!dbPaths.contains(offlineRemovedPath))
+    }
+
+    @Test("Config change invalidates stored fingerprint and triggers full crawl on restart")
+    func configChangeInvalidatesFingerprintAndTriggersFullCrawl() async throws {
+        let dbPath = makeTempDatabasePath()
+        defer { removeTempDatabaseFiles(at: dbPath) }
+
+        let (config1, fileSystem) = SyntheticDriveFixture.anonymousMacDrive(databasePath: dbPath)
+
+        let engine1 = try SearchEngine(
+            config: config1,
+            crawler: fileSystem,
+            watcherFactory: fileSystem
+        )
+        await engine1.start()
+        _ = try #require(await waitForWatchingWithVectors(engine1))
+        #expect(fileSystem.crawlCallCount == 1)
+        engine1.stop()
+
+        var updatedExclusions = config1.excludedDirectoryNames
+        updatedExclusions.insert("build_artifacts")
+        let config2 = SearchConfig(
+            roots: config1.roots,
+            excludedDirectoryNames: updatedExclusions,
+            excludedPathPrefixes: config1.excludedPathPrefixes,
+            databasePath: dbPath,
+            maxDepth: config1.maxDepth,
+            maxIndexedItems: config1.maxIndexedItems,
+            enableVectorSearch: config1.enableVectorSearch
+        )
+
+        let engine2 = try SearchEngine(
+            config: config2,
+            crawler: fileSystem,
+            watcherFactory: fileSystem
+        )
+        defer { engine2.stop() }
+        await engine2.start()
+        _ = try #require(await waitForWatchingWithVectors(engine2))
+        #expect(fileSystem.crawlCallCount == 2)
+    }
 }

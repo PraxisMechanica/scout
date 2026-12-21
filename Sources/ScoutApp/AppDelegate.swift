@@ -94,6 +94,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         installAppActivationObserver()
         createdViewModel.start()
         createdViewModel.performLaunchSpotlightTakeoverIfNeeded()
+        if !createdSettings.hasShownFirstLaunchHUD && !CommandLine.arguments.contains("--smoke-check") {
+            createdSettings.hasShownFirstLaunchHUD = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                self?.showPanel()
+            }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -289,7 +295,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             keyEquivalent: ""
         )
         replaceSpotlightItem.target = self
-        replaceSpotlightItem.state = (settings?.replaceSpotlightCmdSpace ?? true) ? .on : .off
+        replaceSpotlightItem.state = (settings?.replaceSpotlightCmdSpace ?? false) ? .on : .off
         menu.addItem(replaceSpotlightItem)
 
         let settingsItem = NSMenuItem(

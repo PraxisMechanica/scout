@@ -49,8 +49,13 @@ public final class InMemoryFileSystem: FileSystemCrawler, FileSystemWatcherFacto
     private var entries: [String: Entry] = [:]
     private var inaccessibleRoots: Set<String> = []
     private var eventID: UInt64 = 0
+    private var crawlCalls: Int = 0
     private var eventHistory: [EventRecord] = []
     private var watchers: [ObjectIdentifier: WeakWatcherBox] = [:]
+
+    public var crawlCallCount: Int {
+        lock.withLock { crawlCalls }
+    }
 
     public init(
         config: SearchConfig,
@@ -76,6 +81,9 @@ public final class InMemoryFileSystem: FileSystemCrawler, FileSystemWatcherFacto
         onProgress: (@Sendable (Int) -> Void)? = nil,
         shouldCancel: (@Sendable () -> Bool)? = nil
     ) -> CrawlResult {
+        lock.withLock {
+            crawlCalls += 1
+        }
         let startNanos = DispatchTime.now().uptimeNanoseconds
 
         guard config.maxIndexedItems > 0, shouldCancel?() != true else {

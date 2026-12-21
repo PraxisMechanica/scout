@@ -165,9 +165,9 @@ cleanup() {
 trap cleanup EXIT
 
 echo "Building Scout (release, $ARCH_LABEL)..."
-swift build --package-path "$REPO_ROOT" -c release "${BUILD_ARCH_ARGS[@]}" -Xswiftc -warnings-as-errors
+swift build --package-path "$REPO_ROOT" -c release ${BUILD_ARCH_ARGS[@]+"${BUILD_ARCH_ARGS[@]}"} -Xswiftc -warnings-as-errors
 
-BIN_DIR="$(swift build --package-path "$REPO_ROOT" -c release "${BUILD_ARCH_ARGS[@]}" --show-bin-path)"
+BIN_DIR="$(swift build --package-path "$REPO_ROOT" -c release ${BUILD_ARCH_ARGS[@]+"${BUILD_ARCH_ARGS[@]}"} --show-bin-path)"
 RELEASE_BIN="$BIN_DIR/Scout"
 if [[ ! -x "$RELEASE_BIN" && -x "$REPO_ROOT/.build/release/Scout" ]]; then
     RELEASE_BIN="$REPO_ROOT/.build/release/Scout"

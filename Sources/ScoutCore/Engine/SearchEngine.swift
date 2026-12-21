@@ -4,6 +4,7 @@ import Foundation
 
 public final class SearchEngine: @unchecked Sendable {
     private static let metaFSEventIDKey = "fsevent_id"
+    private static let metaConfigFingerprintKey = "config_fingerprint"
     private static let metaEmbedderIDKey = "embedder_id"
     private static let embeddingBatchSize = 256
     private static let ignoredEntryNames: Set<String> = APFSCrawler.ignoredEntryNames
@@ -23,6 +24,7 @@ public final class SearchEngine: @unchecked Sendable {
     private let normalizedRoots: [String]
     private let rootMappings: [(logical: String, canonical: String)]
     private let normalizedExcludedPrefixes: [(exact: String, withSlash: String)]
+    private let configFingerprint: String
     private let eventQueue = DispatchQueue(label: "com.scout.search-engine.events", qos: .utility)
 
     private let lock = NSLock()
@@ -83,6 +85,7 @@ public final class SearchEngine: @unchecked Sendable {
             let withSlash = normalized == "/" ? "/" : normalized + "/"
             return (exact: normalized, withSlash: withSlash)
         }
+        self.configFingerprint = Self.computeConfigFingerprint(config: config)
     }
 
     deinit {
@@ -109,6 +112,7 @@ public final class SearchEngine: @unchecked Sendable {
 
     public func start() async {
         let generation = beginNewGeneration(cancelRescan: true)
+        var cachedItems: [IndexedItem] = []
 
         do {
             let existingItems = try database.loadAllItems()
@@ -127,11 +131,36 @@ public final class SearchEngine: @unchecked Sendable {
             vectorIndex.rebuild(entries: existingVectors.filter { validIDs.contains($0.itemID) })
             lock.withLock {
                 pathToItemID = idMap
+                lastInaccessibleRoots = []
             }
+            cachedItems = existingItems
             emitStatus(.idle(totalItems: trigramIndex.count, vectorItems: vectorIndex.count))
         } catch {
             guard isCurrent(generation) else { return }
             emitStatus(.failed("Failed to load index: \(error.localizedDescription)"))
+        }
+
+        if !cachedItems.isEmpty,
+           let savedEventIDString = (try? database.getMeta(Self.metaFSEventIDKey)) ?? nil,
+           let savedEventID = UInt64(savedEventIDString),
+           savedEventID > 0,
+           let savedFingerprint = (try? database.getMeta(Self.metaConfigFingerprintKey)) ?? nil,
+           savedFingerprint == configFingerprint
+        {
+            guard isCurrent(generation), !Task.isCancelled else { return }
+            if startWatcher(sinceEventID: savedEventID, generation: generation) {
+                if config.enableVectorSearch {
+                    launchBackgroundEmbedding(generation: generation)
+                }
+                emitStatus(
+                    .watching(
+                        totalItems: trigramIndex.count,
+                        vectorItems: vectorIndex.count,
+                        inaccessibleRoots: []
+                    )
+                )
+                return
+            }
         }
 
         await performCrawlAndSync(generation: generation)
@@ -332,6 +361,7 @@ public final class SearchEngine: @unchecked Sendable {
                     }
 
                     try self.database.setMeta(Self.metaFSEventIDKey, value: String(preCrawlEventID))
+                    try self.database.setMeta(Self.metaConfigFingerprintKey, value: self.configFingerprint)
                     try self.database.setMeta(Self.metaEmbedderIDKey, value: self.embedder.modelID)
 
                     let idMap = Self.buildPathToIDMap(from: syncedItems)
@@ -930,6 +960,37 @@ public final class SearchEngine: @unchecked Sendable {
             }
         }
         return false
+    }
+
+    private static func computeConfigFingerprint(config: SearchConfig) -> String {
+        struct Payload: Encodable {
+            let roots: [String]
+            let excludedDirectoryNames: [String]
+            let excludedPathPrefixes: [String]
+            let maxDepth: Int
+            let maxIndexedItems: Int
+        }
+        let payload = Payload(
+            roots: config.roots,
+            excludedDirectoryNames: config.excludedDirectoryNames.sorted(),
+            excludedPathPrefixes: config.excludedPathPrefixes.sorted(),
+            maxDepth: config.maxDepth,
+            maxIndexedItems: config.maxIndexedItems
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        if let data = try? encoder.encode(payload),
+           let encoded = String(data: data, encoding: .utf8)
+        {
+            return encoded
+        }
+        return [
+            config.roots.joined(separator: "\0"),
+            config.excludedDirectoryNames.sorted().joined(separator: "\0"),
+            config.excludedPathPrefixes.sorted().joined(separator: "\0"),
+            String(config.maxDepth),
+            String(config.maxIndexedItems),
+        ].joined(separator: "\u{1}")
     }
 
     private static func buildPathToIDMap(from items: [IndexedItem]) -> [String: Int64] {
