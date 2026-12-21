@@ -12,14 +12,14 @@ The table below compares Scout with [macOS Spotlight](https://support.apple.com/
 
 | Dimension | Scout | [macOS Spotlight](https://support.apple.com/guide/mac-help/find-what-you-need-with-spotlight-mchlp1008/mac) | [Raycast](https://www.raycast.com/) |
 | --- | --- | --- | --- |
-| Index source | Direct Apple File System (APFS) `getattrlistbulk` crawl with incremental `FSEvents` updates into SQLite Write-Ahead Logging (WAL) storage | Shared macOS metadata daemon (`mds` and `mdworker`) | macOS Spotlight index and extension-specific sources |
+| Index source | Direct Apple File System (APFS) `getattrlistbulk` crawl with warm-start `FSEvents` catch-up from SQLite `fsevent_id` into Write-Ahead Logging (WAL) storage | Shared macOS metadata daemon (`mds` and `mdworker`) | macOS Spotlight index and extension-specific sources |
 | Matching and ranking | Trigram inverted index, fuzzy acronym and typo matching, offline vector similarity, prefix filters, and local frecency | System metadata relevance blended with category and web suggestions | Fuzzy matching across installed commands, extensions, and Spotlight file results |
 | Network and accounts | Zero network requests and zero user accounts | Optional web, Siri, and Apple service suggestions | Optional cloud sync, user accounts, and hosted services |
 | Scope | Local applications, folders, and files, plus an optional local `SearchSource` protocol | System-wide files, mail, photos, contacts, calculations, and web results | Productivity suite with extensions, clipboard history, window management, snippets, and hosted artificial intelligence (AI) integrations |
 | Bundle size | 1.2 MB signed macOS application bundle | Built into macOS | Large desktop application bundle with extension runtime |
 | License | MIT | Proprietary (Apple macOS) | Proprietary (free tier and paid plans) |
 
-[macOS Spotlight](https://support.apple.com/guide/mac-help/find-what-you-need-with-spotlight-mchlp1008/mac) handles broad system search through the shared macOS metadata daemon (`mds` and `mdworker`). Because `mds` mixes local files with web suggestions and system categories while scheduling indexing globally, searches in developer directories can stall or miss recently created files. Scout crawls configured roots directly with APFS `getattrlistbulk`, tracks changes incrementally with `FSEvents`, stores its SQLite WAL index locally (`~/Library/Application Support/Scout/index.sqlite3`), and ranks matches deterministically across local applications, folders, and files.
+[macOS Spotlight](https://support.apple.com/guide/mac-help/find-what-you-need-with-spotlight-mchlp1008/mac) handles broad system search through the shared macOS metadata daemon (`mds` and `mdworker`). Because `mds` mixes local files with web suggestions and system categories while scheduling indexing globally, searches in developer directories can stall or miss recently created files. Scout crawls configured roots directly with APFS `getattrlistbulk`, tracks changes incrementally with `FSEvents` (resuming from the last persisted `fsevent_id` on restart to skip full re-crawling), stores its SQLite WAL index locally (`~/Library/Application Support/Scout/index.sqlite3`), and ranks matches deterministically across local applications, folders, and files.
 
 [Raycast](https://www.raycast.com/) is a broad productivity suite offering extensions, cloud accounts, clipboard history, window management, snippets, and hosted AI integrations. Scout focuses strictly on local search and launching. It ships as a 1.2 MB native Swift binary with zero external dependencies and zero network requests, and it exposes a minimal protocol seam (`SearchSource`) for optional local extensions such as file-content search.
 
@@ -103,7 +103,7 @@ Ad-hoc signatures change on every rebuild, causing macOS Transparency, Consent, 
 
 ### Packaging and Notarization
 
-Build universal `.dmg` and `.zip` artifacts with Developer ID signing, then submit the disk image for Apple notarization:
+Build universal `.dmg` and `.zip` artifacts with Developer ID signing, then submit the disk image for Apple notarization. Prebuilt GitHub Release `.dmg` and `.zip` artifacts are ad-hoc signed until Apple Developer ID notarization credentials are configured, so building locally from source avoids macOS Gatekeeper prompts.
 
 ```bash
 # Build universal .dmg and .zip artifacts
@@ -117,11 +117,11 @@ A Homebrew Cask template for release taps is available at [`packaging/homebrew/s
 
 ### Replace Spotlight on `⌘ + Space`
 
-Scout includes a persisted setting to reclaim symbolic hotkey `64` (`⌘ + Space`) from Spotlight:
+Scout leaves macOS Spotlight intact on first launch, opens the search head-up display (HUD) automatically once, and binds `⌥ + Space` immediately:
 
-- Toggle **Replace Spotlight on `⌘ + Space`** in the menu bar item or in `⌘,` **Settings**.
-- Disable that toggle (or quit with **Restore Spotlight when Scout quits** enabled) to restore Spotlight's binding immediately.
-- Use `⌥ + Space` as the fallback hotkey at any time.
+- Click **Use `⌘Space`** in the HUD banner, or toggle **Replace Spotlight on `⌘ + Space`** in the menu bar item or `⌘,` **Settings**, to reclaim symbolic hotkey `64` from Spotlight.
+- **Restore Spotlight when Scout quits** is enabled by default, so quitting Scout restores Spotlight's `⌘ + Space` binding automatically unless you disable that option.
+- Disable **Replace Spotlight on `⌘ + Space`** at any time to restore Spotlight immediately while keeping `⌥ + Space` available.
 
 Inspect or update the hotkey binding from the Command-Line Interface (CLI) with the bundled script:
 

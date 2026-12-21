@@ -119,7 +119,7 @@ struct SearchHUDView: View {
                 Image(systemName: "command")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
-                Text("Spotlight owns ⌘Space (use ⌥Space for now)")
+                Text("Press ⌥Space anytime, or click Use ⌘Space to replace Spotlight")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -263,7 +263,9 @@ struct SearchHUDView: View {
     private var footerRightText: String {
         if !viewModel.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let formattedMs = String(format: "%.1f ms", viewModel.elapsedMilliseconds)
-            return "\(viewModel.matches.count) hits · \(formattedMs)"
+            let count = viewModel.matches.count
+            let hitLabel = count == 1 ? "1 hit" : "\(count) hits"
+            return "\(hitLabel) · \(formattedMs)"
         }
 
         switch viewModel.indexStatus {

@@ -109,7 +109,7 @@ jobs:
             fi
           done < <(security list-keychains -d user)
 
-          security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" ${EXISTING_KEYCHAINS[@]+"${EXISTING_KEYCHAINS[@]}"}
           rm -f "$CERT_PATH"
 
       - name: Build and sign universal bundle, DMG, and ZIP

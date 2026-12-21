@@ -7,11 +7,13 @@ final class ScoutSettings: ObservableObject {
         static let replaceSpotlightCmdSpace = "scout.replaceSpotlightCmdSpace"
         static let enableOptionSpaceFallback = "scout.enableOptionSpaceFallback"
         static let restoreSpotlightOnQuit = "scout.restoreSpotlightOnQuit"
+        static let hasShownFirstLaunchHUD = "scout.hasShownFirstLaunchHUD"
     }
 
-    static let defaultReplaceSpotlightCmdSpace = true
+    static let defaultReplaceSpotlightCmdSpace = false
     static let defaultEnableOptionSpaceFallback = true
-    static let defaultRestoreSpotlightOnQuit = false
+    static let defaultRestoreSpotlightOnQuit = true
+    static let defaultHasShownFirstLaunchHUD = false
 
     @Published var replaceSpotlightCmdSpace: Bool {
         didSet {
@@ -31,6 +33,12 @@ final class ScoutSettings: ObservableObject {
         }
     }
 
+    @Published var hasShownFirstLaunchHUD: Bool {
+        didSet {
+            userDefaults.set(hasShownFirstLaunchHUD, forKey: Keys.hasShownFirstLaunchHUD)
+        }
+    }
+
     var shouldBindOptionSpace: Bool {
         enableOptionSpaceFallback || !replaceSpotlightCmdSpace
     }
@@ -43,9 +51,11 @@ final class ScoutSettings: ObservableObject {
             Keys.replaceSpotlightCmdSpace: Self.defaultReplaceSpotlightCmdSpace,
             Keys.enableOptionSpaceFallback: Self.defaultEnableOptionSpaceFallback,
             Keys.restoreSpotlightOnQuit: Self.defaultRestoreSpotlightOnQuit,
+            Keys.hasShownFirstLaunchHUD: Self.defaultHasShownFirstLaunchHUD,
         ])
         self.replaceSpotlightCmdSpace = userDefaults.bool(forKey: Keys.replaceSpotlightCmdSpace)
         self.enableOptionSpaceFallback = userDefaults.bool(forKey: Keys.enableOptionSpaceFallback)
         self.restoreSpotlightOnQuit = userDefaults.bool(forKey: Keys.restoreSpotlightOnQuit)
+        self.hasShownFirstLaunchHUD = userDefaults.bool(forKey: Keys.hasShownFirstLaunchHUD)
     }
 }
