@@ -333,4 +333,87 @@ struct IndexDatabaseTests {
             #expect(abs(score - reloaded) < 1e-12)
         }
     }
+
+    #if arch(arm64)
+    @Test("Portable binary16 encoding and decoding match native Float16 bit-for-bit on arm64")
+    func portableBinary16MatchesNativeFloat16() {
+        var inputs: [Float] = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            0.1,
+            -0.1,
+            3.1415927,
+            -3.1415927,
+            Float.leastNonzeroMagnitude,
+            -Float.leastNonzeroMagnitude,
+            Float.leastNormalMagnitude,
+            -Float.leastNormalMagnitude,
+            // Subnormal and tie-to-even boundaries around 2^-25, 2^-24, 2^-14.
+            Float(bitPattern: 0x3300_0000), // exact 2^-25 (ties to 0)
+            Float(bitPattern: 0x3300_0001), // just above 2^-25 (rounds up to min subnormal)
+            Float(bitPattern: 0xB300_0000), // -2^-25
+            Float(bitPattern: 0xB300_0001), // just below -2^-25
+            Float(bitPattern: 0x3380_0000), // smallest subnormal 2^-24
+            Float(bitPattern: 0x33C0_0000), // tie between 1 and 2 * 2^-24 (rounds to even 2)
+            Float(bitPattern: 0x3420_0000), // tie between 2 and 3 * 2^-24 (rounds to even 2)
+            Float(bitPattern: 0x387F_D000), // tie below largest subnormal
+            Float(bitPattern: 0x387F_F000), // rounds largest subnormal up to min normal 2^-14
+            Float(bitPattern: 0x3880_0000), // smallest normal 2^-14
+            // Normal rounding ties and overflow boundaries around 65504..65536.
+            Float(bitPattern: 0x3F80_1000), // tie at 1.0 + 0.5 ulp (rounds to even 1.0)
+            Float(bitPattern: 0x3F80_3000), // tie at 1.0 + 1.5 ulp (rounds to even 1.0 + 2 ulp)
+            65504.0,                        // max finite binary16
+            -65504.0,
+            65519.0,                        // just below overflow tie (rounds to 65504)
+            65520.0,                        // exact overflow tie (rounds to +inf)
+            -65520.0,                       // exact negative overflow tie (rounds to -inf)
+            65536.0,
+            -65536.0,
+            Float.greatestFiniteMagnitude,
+            -Float.greatestFiniteMagnitude,
+            Float.infinity,
+            -Float.infinity,
+            Float.nan,
+            Float.signalingNaN,
+            Float(bitPattern: 0x7FC0_0001), // quiet NaN with payload bit dropped
+            Float(bitPattern: 0x7FC0_2000), // quiet NaN with preserved payload bit
+            Float(bitPattern: 0xFFC1_2000), // negative quiet NaN with payload
+            Float(bitPattern: 0x7F80_2000), // signaling NaN with payload
+        ]
+
+        // Include every Float value representable by binary16.
+        for raw in UInt16.min...UInt16.max {
+            inputs.append(Float(Float16(bitPattern: raw)))
+        }
+
+        let packed = IndexDatabase.packFloat16(inputs)
+        #expect(packed.count == inputs.count * 2)
+        for (index, value) in inputs.enumerated() {
+            let expected = Float16(value).bitPattern
+            let actual = UInt16(packed[index * 2]) | (UInt16(packed[index * 2 + 1]) << 8)
+            #expect(actual == expected, "pack mismatch at index \(index) for \(value.bitPattern): actual \(actual) != expected \(expected)")
+        }
+
+        // Verify unpack across all 65,536 possible binary16 bit patterns.
+        let allBits = Array(UInt16.min...UInt16.max)
+        var rawBytes = [UInt8](repeating: 0, count: allBits.count * 2)
+        for (index, bits) in allBits.enumerated() {
+            rawBytes[index * 2] = UInt8(truncatingIfNeeded: bits)
+            rawBytes[index * 2 + 1] = UInt8(truncatingIfNeeded: bits >> 8)
+        }
+        let unpacked = rawBytes.withUnsafeBytes { buffer in
+            IndexDatabase.unpackFloat16(from: buffer.baseAddress!, dimension: allBits.count)
+        }
+        #expect(unpacked.count == allBits.count)
+        for (index, bits) in allBits.enumerated() {
+            let expected = Float(Float16(bitPattern: bits)).bitPattern
+            let actual = unpacked[index].bitPattern
+            #expect(actual == expected, "unpack mismatch for 0x\(String(bits, radix: 16)): actual 0x\(String(actual, radix: 16)) != expected 0x\(String(expected, radix: 16))")
+        }
+    }
+    #endif
 }
