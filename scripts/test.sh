@@ -49,10 +49,14 @@ fi
 CMD=(
     swift test
     --package-path "$REPO_ROOT"
-    "${CONFIG_ARGS[@]}"
-    -Xswiftc -warnings-as-errors
-    "${FRAMEWORK_ARGS[@]}"
 )
+if [[ ${#CONFIG_ARGS[@]} -gt 0 ]]; then
+    CMD+=("${CONFIG_ARGS[@]}")
+fi
+CMD+=(-Xswiftc -warnings-as-errors)
+if [[ ${#FRAMEWORK_ARGS[@]} -gt 0 ]]; then
+    CMD+=("${FRAMEWORK_ARGS[@]}")
+fi
 if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
     CMD+=("${EXTRA_ARGS[@]}")
 fi
