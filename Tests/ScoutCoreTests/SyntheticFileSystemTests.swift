@@ -1,0 +1,340 @@
+import Foundation
+import Testing
+@testable import ScoutCore
+
+private final class StatusRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var history: [IndexStatus] = []
+
+    func record(_ status: IndexStatus) {
+        lock.withLock {
+            history.append(status)
+        }
+    }
+
+    var statuses: [IndexStatus] {
+        lock.withLock { history }
+    }
+}
+
+@Suite("Synthetic FileSystem End-to-End")
+struct SyntheticFileSystemTests {
+    private func waitUntil(
+        timeout: Duration = .seconds(5),
+        pollInterval: Duration = .milliseconds(10),
+        _ predicate: @escaping @Sendable () async -> Bool
+    ) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while clock.now < deadline {
+            if await predicate() {
+                return true
+            }
+            try? await Task.sleep(for: pollInterval)
+        }
+        return await predicate()
+    }
+
+    private func makeEngine(
+        maxIndexedItems: Int = 50_000,
+        enableVectorSearch: Bool = true,
+        configure: ((InMemoryFileSystem) -> Void)? = nil
+    ) throws -> (engine: SearchEngine, fileSystem: InMemoryFileSystem, config: SearchConfig) {
+        let (config, fileSystem) = SyntheticDriveFixture.anonymousMacDrive(
+            maxIndexedItems: maxIndexedItems,
+            enableVectorSearch: enableVectorSearch
+        )
+        configure?(fileSystem)
+        let engine = try SearchEngine(
+            config: config,
+            crawler: fileSystem,
+            watcherFactory: fileSystem
+        )
+        return (engine, fileSystem, config)
+    }
+
+    private func waitForWatchingWithVectors(_ engine: SearchEngine) async -> IndexStatus? {
+        let reached = await waitUntil {
+            guard case let .watching(totalItems, vectorItems, _) = engine.currentStatus else {
+                return false
+            }
+            return totalItems > 0 && vectorItems == totalItems
+        }
+        return reached ? engine.currentStatus : nil
+    }
+
+    @Test("Full startup crawls synthetic drive, builds trigram and vector indexes, and reaches watching")
+    func fullStartupAndWatching() async throws {
+        let (engine, _, _) = try makeEngine()
+        defer { engine.stop() }
+
+        let recorder = StatusRecorder()
+        engine.setStatusHandler { status in
+            recorder.record(status)
+        }
+
+        await engine.start()
+        let finalStatus = try #require(await waitForWatchingWithVectors(engine))
+
+        guard case let .watching(totalItems, vectorItems, inaccessibleRoots) = finalStatus else {
+            Issue.record("Expected .watching status, got \(finalStatus)")
+            return
+        }
+        #expect(totalItems > 0)
+        #expect(vectorItems == totalItems)
+        #expect(engine.trigramIndex.count == totalItems)
+        #expect(engine.vectorIndex.count == vectorItems)
+        #expect(inaccessibleRoots.isEmpty)
+
+        let dbItems = try engine.database.loadAllItems()
+        #expect(dbItems.count == totalItems)
+
+        let seenCrawling = recorder.statuses.contains {
+            if case .crawling = $0 { return true }
+            return false
+        }
+        let seenEmbedding = recorder.statuses.contains {
+            if case .embedding = $0 { return true }
+            return false
+        }
+        #expect(seenCrawling)
+        #expect(seenEmbedding)
+    }
+
+    @Test("Synthetic drive enforces exclusion parity for directories and opaque bundles while indexing docs/target")
+    func exclusionsParity() async throws {
+        let (engine, _, _) = try makeEngine()
+        defer { engine.stop() }
+
+        await engine.start()
+        _ = try #require(await waitForWatchingWithVectors(engine))
+
+        let indexedPaths = Set(try engine.database.loadAllItems().map(\.path))
+
+        #expect(!indexedPaths.contains("/Users/demo/Projects/scout/.git/config"))
+        #expect(!indexedPaths.contains("/Users/demo/Projects/scout/node_modules/pkg/index.js"))
+        #expect(!indexedPaths.contains("/Users/demo/Projects/scout/target/debug/bin"))
+        #expect(!indexedPaths.contains("/Applications/Safari.app/Contents/Info.plist"))
+        #expect(!indexedPaths.contains { $0.contains("/.git/") || $0.contains("/node_modules/") || $0.contains("/target/debug/") })
+        #expect(indexedPaths.contains("/Users/demo/Projects/scout/docs/target"))
+
+        let gitResp = await engine.search("config", limit: 20)
+        #expect(!gitResp.matches.contains { $0.item.path.contains("/.git/") })
+
+        let nodeResp = await engine.search("index.js", limit: 20)
+        #expect(!nodeResp.matches.contains { $0.item.path.contains("/node_modules/") })
+
+        let targetResp = await engine.search("file:target", limit: 20)
+        #expect(targetResp.matches.contains { $0.item.path == "/Users/demo/Projects/scout/docs/target" })
+        #expect(!targetResp.matches.contains { $0.item.path.contains("/target/debug/") })
+    }
+
+    @Test("Hybrid search handles fuzzy acronyms, typos, offline semantics, and kind prefix filters")
+    func hybridSearchOnSyntheticDrive() async throws {
+        let (engine, _, _) = try makeEngine()
+        defer { engine.stop() }
+
+        await engine.start()
+        _ = try #require(await waitForWatchingWithVectors(engine))
+
+        // Fuzzy acronym: "txrt" -> Tax_Return_2025.pdf
+        let acronymResp = await engine.search("txrt", limit: 10)
+        #expect(acronymResp.matches.first?.item.name == "Tax_Return_2025.pdf")
+
+        // Typo: "fierfox" -> Firefox
+        let typoResp = await engine.search("fierfox", limit: 10)
+        #expect(typoResp.matches.first?.item.name == "Firefox")
+        #expect(typoResp.matches.first?.item.kind == .application)
+
+        // Offline semantic: "finances" -> Q4_Budget_2025.xlsx / Monthly_Expenses_2025.csv
+        let semanticResp = await engine.search("finances", limit: 10)
+        let semanticFinancePaths = Set(semanticResp.matches.map(\.item.path))
+        #expect(
+            semanticFinancePaths.contains("/Users/demo/Documents/Finance/Q4_Budget_2025.xlsx")
+                || semanticFinancePaths.contains("/Users/demo/Documents/Finance/Monthly_Expenses_2025.csv")
+        )
+        let budgetMatch = try #require(
+            semanticResp.matches.first {
+                $0.item.name == "Q4_Budget_2025.xlsx" || $0.item.name == "Monthly_Expenses_2025.csv"
+            }
+        )
+        #expect(budgetMatch.semanticScore > 0)
+
+        // Prefix filter: app:ter -> Terminal
+        let appResp = await engine.search("app:ter", limit: 10)
+        #expect(!appResp.matches.isEmpty)
+        #expect(appResp.matches.allSatisfy { $0.item.kind == .application })
+        #expect(appResp.matches.first?.item.name == "Terminal")
+
+        // Prefix filter: dir:fin -> Finance
+        let dirResp = await engine.search("dir:fin", limit: 10)
+        #expect(!dirResp.matches.isEmpty)
+        #expect(dirResp.matches.allSatisfy { $0.item.kind == .folder })
+        #expect(dirResp.matches.first?.item.name == "Finance")
+
+        // Prefix filter: file:arch -> Architecture_Notes.md
+        let fileResp = await engine.search("file:arch", limit: 10)
+        #expect(!fileResp.matches.isEmpty)
+        #expect(fileResp.matches.allSatisfy { $0.item.kind == .file })
+        #expect(fileResp.matches.first?.item.name == "Architecture_Notes.md")
+    }
+
+    @Test("Live incremental watcher handles add, update, rename, delete, and directory rescan")
+    func liveIncrementalWatcher() async throws {
+        let (engine, fileSystem, _) = try makeEngine()
+        defer { engine.stop() }
+
+        await engine.start()
+        _ = try #require(await waitForWatchingWithVectors(engine))
+
+        let initialItemCount = engine.trigramIndex.count
+        let initialVectorCount = engine.vectorIndex.count
+
+        // 1. Add a new file and confirm lexical + semantic indexing.
+        let addedPath = "/Users/demo/Documents/Finance/Annual_Forecast_2026.xlsx"
+        fileSystem.addFile(at: addedPath, size: 65_536, modifiedAt: 1_765_100_000)
+
+        let addedVisible = await waitUntil {
+            let resp = await engine.search("Annual_Forecast_2026", limit: 10)
+            return resp.matches.first?.item.path == addedPath && engine.vectorIndex.count == initialVectorCount + 1
+        }
+        #expect(addedVisible)
+        #expect(engine.trigramIndex.count == initialItemCount + 1)
+
+        let semanticAddedResp = await engine.search("finances", limit: 20)
+        let semanticAddedMatch = try #require(semanticAddedResp.matches.first { $0.item.path == addedPath })
+        #expect(semanticAddedMatch.semanticScore > 0)
+
+        // 2. Update the file metadata and verify DB and index reflect it.
+        fileSystem.updateFile(at: addedPath, size: 98_304, modifiedAt: 1_765_200_000)
+        let updatedVisible = await waitUntil {
+            let resp = await engine.search("Annual_Forecast_2026", limit: 5)
+            guard let item = resp.matches.first?.item else { return false }
+            return item.path == addedPath && item.size == 98_304 && item.modifiedAt == 1_765_200_000
+        }
+        #expect(updatedVisible)
+
+        // 3. Rename the file and confirm old path disappears while new path ranks #1.
+        let renamedPath = "/Users/demo/Documents/Finance/Final_Revenue_Plan_2026.xlsx"
+        fileSystem.renamePath(from: addedPath, to: renamedPath)
+
+        let renameVisible = await waitUntil {
+            let oldResp = await engine.search("Annual_Forecast_2026", limit: 10)
+            let newResp = await engine.search("Final_Revenue_Plan_2026", limit: 10)
+            let oldGone = !oldResp.matches.contains { $0.item.path == addedPath }
+            let newIsFirst = newResp.matches.first?.item.path == renamedPath
+            return oldGone && newIsFirst
+        }
+        #expect(renameVisible)
+        let oldPathAfterRename = await engine.search("Annual_Forecast_2026", limit: 10)
+        #expect(!oldPathAfterRename.matches.contains { $0.item.path == addedPath })
+        let newPathAfterRename = await engine.search("Final_Revenue_Plan_2026", limit: 10)
+        #expect(newPathAfterRename.matches.first?.item.path == renamedPath)
+
+        // 4. Delete the renamed file and verify eviction from search results and vectorIndex.
+        fileSystem.removePath(renamedPath)
+        let removeVisible = await waitUntil {
+            let resp = await engine.search("Final_Revenue_Plan_2026", limit: 10)
+            let gone = !resp.matches.contains { $0.item.path == renamedPath }
+            return gone && engine.vectorIndex.count == initialVectorCount && engine.trigramIndex.count == initialItemCount
+        }
+        #expect(removeVisible)
+        #expect(engine.vectorIndex.count == initialVectorCount)
+        #expect(engine.trigramIndex.count == initialItemCount)
+        let dbPathsAfterDelete = Set(try engine.database.loadAllItems().map(\.path))
+        #expect(!dbPathsAfterDelete.contains(renamedPath))
+
+        // 5. Trigger directory rescan and confirm subtree stays consistent in trigram + vector indexes.
+        fileSystem.triggerDirectoryRescan(at: "/Users/demo/Notes")
+        let rescanSettled = await waitUntil {
+            let resp = await engine.search("Quarterly_Roadmap.md", limit: 5)
+            return resp.matches.first?.item.path == "/Users/demo/Notes/Quarterly_Roadmap.md"
+                && engine.trigramIndex.count == initialItemCount
+                && engine.vectorIndex.count == initialVectorCount
+        }
+        #expect(rescanSettled)
+    }
+
+    @Test("Simulated Full Disk Access denial reports inaccessibleRoots and skips denied subtree")
+    func simulatedInaccessibleRoots() async throws {
+        let (engine, _, _) = try makeEngine { fileSystem in
+            fileSystem.addFile(at: "/Users/demo/Desktop/Protected_Note.txt", size: 1_024)
+            fileSystem.setInaccessibleRoots(["/Users/demo/Desktop"])
+        }
+        defer { engine.stop() }
+
+        await engine.start()
+        let finalStatus = try #require(await waitForWatchingWithVectors(engine))
+
+        guard case let .watching(_, _, inaccessibleRoots) = finalStatus else {
+            Issue.record("Expected .watching status, got \(finalStatus)")
+            return
+        }
+        #expect(inaccessibleRoots.contains("/Users/demo/Desktop"))
+
+        let deniedResp = await engine.search("Protected_Note.txt", limit: 10)
+        #expect(!deniedResp.matches.contains { $0.item.path == "/Users/demo/Desktop/Protected_Note.txt" })
+        #expect(!Set(try engine.database.loadAllItems().map(\.path)).contains("/Users/demo/Desktop/Protected_Note.txt"))
+    }
+
+    @Test("maxIndexedItems cap applies to both initial crawl and incremental watcher inserts")
+    func maxIndexedItemsCap() async throws {
+        let cap = 10
+        let (engine, fileSystem, _) = try makeEngine(maxIndexedItems: cap)
+        defer { engine.stop() }
+
+        await engine.start()
+        let finalStatus = try #require(await waitForWatchingWithVectors(engine))
+
+        guard case let .watching(totalItems, vectorItems, _) = finalStatus else {
+            Issue.record("Expected .watching status, got \(finalStatus)")
+            return
+        }
+        #expect(totalItems == cap)
+        #expect(vectorItems <= cap)
+        #expect(engine.trigramIndex.count == cap)
+        #expect(try engine.database.loadAllItems().count == cap)
+
+        // Adding new files beyond cap must not increase indexed count.
+        let overflowPath = "/Users/demo/Notes/Overflow_Document_One.md"
+        let overflowPathTwo = "/Users/demo/Notes/Overflow_Document_Two.md"
+        fileSystem.addFile(at: overflowPath, size: 512)
+        fileSystem.addFile(at: overflowPathTwo, size: 512)
+
+        // Wait briefly for the watcher eventQueue to process both batches.
+        try? await Task.sleep(for: .milliseconds(150))
+
+        #expect(engine.trigramIndex.count == cap)
+        #expect(engine.vectorIndex.count <= cap)
+        #expect(try engine.database.loadAllItems().count == cap)
+
+        let overflowResp = await engine.search("Overflow_Document", limit: 10)
+        #expect(!overflowResp.matches.contains { $0.item.path == overflowPath || $0.item.path == overflowPathTwo })
+        let dbPathsAtCap = Set(try engine.database.loadAllItems().map(\.path))
+        #expect(!dbPathsAtCap.contains(overflowPath))
+        #expect(!dbPathsAtCap.contains(overflowPathTwo))
+    }
+
+    @Test("Clean teardown stops watcher so subsequent filesystem mutations are ignored")
+    func cleanTeardown() async throws {
+        let (engine, fileSystem, _) = try makeEngine()
+
+        await engine.start()
+        _ = try #require(await waitForWatchingWithVectors(engine))
+
+        let countBeforeStop = engine.trigramIndex.count
+        let vectorsBeforeStop = engine.vectorIndex.count
+
+        engine.stop()
+
+        let postStopPath = "/Users/demo/Notes/After_Stop_File.md"
+        fileSystem.addFile(at: postStopPath, size: 256)
+        try? await Task.sleep(for: .milliseconds(100))
+
+        #expect(engine.trigramIndex.count == countBeforeStop)
+        #expect(engine.vectorIndex.count == vectorsBeforeStop)
+        let afterStopResp = await engine.search("After_Stop_File", limit: 10)
+        #expect(!afterStopResp.matches.contains { $0.item.path == postStopPath })
+        #expect(!Set(try engine.database.loadAllItems().map(\.path)).contains(postStopPath))
+    }
+}

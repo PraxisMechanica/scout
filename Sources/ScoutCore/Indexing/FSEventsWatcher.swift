@@ -2,38 +2,9 @@ import CoreServices
 import Dispatch
 import Foundation
 
-/// A coalesced batch of filesystem events emitted by ``FSEventsWatcher``.
-public struct FileSystemBatch: Sendable {
-    /// Deduplicated paths that were created, modified, renamed, removed, or whose root changed.
-    /// Callers inspect filesystem existence (for example, via `lstat`) to decide upsert vs delete.
-    public let changedPaths: [String]
-
-    /// Deduplicated directory or root paths where `kFSEventStreamEventFlagMustScanSubDirs`,
-    /// `kFSEventStreamEventFlagRootChanged`, mount/unmount, or drop flags fired.
-    public let rescanDirectoryPaths: [String]
-
-    /// `true` when kernel/user event queues overflowed, event IDs wrapped, or a subtree rescan
-    /// had no concrete path to target.
-    public let requiresFullRescan: Bool
-
-    /// Highest observed FSEvents event ID at the time the batch was flushed.
-    public let latestEventID: UInt64
-
-    public init(
-        changedPaths: [String],
-        rescanDirectoryPaths: [String],
-        requiresFullRescan: Bool,
-        latestEventID: UInt64
-    ) {
-        self.changedPaths = changedPaths
-        self.rescanDirectoryPaths = rescanDirectoryPaths
-        self.requiresFullRescan = requiresFullRescan
-        self.latestEventID = latestEventID
-    }
-}
-
 /// Incremental macOS `FSEvents` filesystem watcher with burst coalescing and safe teardown.
-public final class FSEventsWatcher: @unchecked Sendable {
+public final class FSEventsWatcher: FileSystemWatcher, @unchecked Sendable {
+    public typealias FileSystemBatch = ScoutCore.FileSystemBatch
     /// Small reference box held by `FSEventStreamContext.info`.
     ///
     /// It holds only a `weak` reference to ``FSEventsWatcher`` so `FSEventStreamRef` and
@@ -559,5 +530,28 @@ public final class FSEventsWatcher: @unchecked Sendable {
             }
         }
         return result
+    }
+}
+
+/// Production ``FileSystemWatcherFactory`` backed by macOS `FSEvents`.
+public struct FSEventsWatcherFactory: FileSystemWatcherFactory {
+    public init() {}
+
+    public func currentEventID() -> UInt64 {
+        FSEventsWatcher.currentSystemEventID()
+    }
+
+    public func makeWatcher(
+        roots: [String],
+        sinceEventID: UInt64?,
+        latency: TimeInterval,
+        onBatch: @escaping @Sendable (FileSystemBatch) -> Void
+    ) -> any FileSystemWatcher {
+        FSEventsWatcher(
+            roots: roots,
+            sinceEventID: sinceEventID,
+            latency: latency,
+            onBatch: onBatch
+        )
     }
 }

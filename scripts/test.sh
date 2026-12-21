@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-CLT_FRAMEWORKS="/Library/Developer/CommandLineTools/Library/Developer/Frameworks"
+ACTIVE_DEV_DIR="$(xcode-select -p 2>/dev/null || true)"
 
 CONFIG_ARGS=()
 EXTRA_ARGS=()
@@ -12,7 +12,7 @@ usage() {
     cat <<'EOF'
 Usage: ./scripts/test.sh [--release] [swift test args...]
 
-Runs Scout's Swift Testing suite under CommandLineTools with warnings as errors.
+Runs Scout's Swift Testing suite with warnings as errors.
 
 Options:
   --release    Run tests in release configuration (-c release)
@@ -37,13 +37,21 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+FRAMEWORK_ARGS=()
+if [[ "$ACTIVE_DEV_DIR" == "/Library/Developer/CommandLineTools"* ]] && \
+   [[ -d "$ACTIVE_DEV_DIR/Library/Developer/Frameworks/Testing.framework" ]]; then
+    export SCOUT_USE_CLT_TESTING=1
+    FRAMEWORK_ARGS=(-Xswiftc -F -Xswiftc "$ACTIVE_DEV_DIR/Library/Developer/Frameworks")
+else
+    export SCOUT_USE_CLT_TESTING=0
+fi
+
 CMD=(
     swift test
     --package-path "$REPO_ROOT"
     "${CONFIG_ARGS[@]}"
     -Xswiftc -warnings-as-errors
-    -Xswiftc -F
-    -Xswiftc "$CLT_FRAMEWORKS"
+    "${FRAMEWORK_ARGS[@]}"
 )
 if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
     CMD+=("${EXTRA_ARGS[@]}")

@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    timeout-minutes: 2
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Swift build artifacts
+        uses: actions/cache@v4
+        with:
+          path: .build
+          key: ${{ runner.os }}-${{ runner.arch }}-swift-${{ hashFiles('Package.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-swift-
+
+      - name: Run synthetic-drive and unit tests
+        run: perl -e 'alarm 90; exec @ARGV' -- ./scripts/test.sh
+
+      - name: Build Scout product and run smoke check
+        run: swift build -Xswiftc -warnings-as-errors --product Scout && .build/debug/Scout --smoke-check
+
+      - name: Lint shell scripts and typecheck example
+        run: |
+          bash -n scripts/*.sh
+          MODULE_DIR="$(swift build --show-bin-path)/Modules"
+          swiftc -typecheck -warnings-as-errors -swift-version 6 -I "$MODULE_DIR" Examples/FileContentSearchSourceExample.swift
