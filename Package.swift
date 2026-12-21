@@ -6,6 +6,16 @@ import PackageDescription
 let cltFrameworksPath = "/Library/Developer/CommandLineTools/Library/Developer/Frameworks"
 let cltUsrLibPath = "/Library/Developer/CommandLineTools/Library/Developer/usr/lib"
 let hasCLTTesting = FileManager.default.fileExists(atPath: "\(cltFrameworksPath)/Testing.framework")
+let hasXcodeApp = FileManager.default.fileExists(atPath: "/Applications/Xcode.app")
+let useCLTTesting: Bool
+switch ProcessInfo.processInfo.environment["SCOUT_USE_CLT_TESTING"] {
+case "0":
+    useCLTTesting = false
+case "1":
+    useCLTTesting = true
+default:
+    useCLTTesting = hasCLTTesting && !hasXcodeApp
+}
 
 let accelerateFlags: [String] = [
     "-Xcc", "-DACCELERATE_NEW_LAPACK",
@@ -13,7 +23,7 @@ let accelerateFlags: [String] = [
 ]
 
 var testLinkerSettings: [LinkerSetting] = []
-if hasCLTTesting {
+if useCLTTesting {
     testLinkerSettings.append(
         .unsafeFlags([
             "-F", cltFrameworksPath,

@@ -1,27 +1,13 @@
 import Darwin
 import Foundation
 
-public struct APFSCrawler: Sendable {
-    public struct CrawlResult: Sendable {
-        public let items: [IndexedItem]
-        public let inaccessibleRoots: [String]
-        public let elapsedMilliseconds: Double
-
-        public init(
-            items: [IndexedItem],
-            inaccessibleRoots: [String],
-            elapsedMilliseconds: Double
-        ) {
-            self.items = items
-            self.inaccessibleRoots = inaccessibleRoots
-            self.elapsedMilliseconds = elapsedMilliseconds
-        }
-    }
+public struct APFSCrawler: FileSystemCrawler {
+    public typealias CrawlResult = ScoutCore.CrawlResult
 
     private static let bulkBufferSize = 65_536
     private static let progressInterval = 2_000
-    private static let ignoredEntryNames: Set<String> = [".", "..", ".DS_Store"]
-    private static let opaqueBundleExtensions: Set<String> = [
+    static let ignoredEntryNames: Set<String> = [".", "..", ".DS_Store"]
+    static let opaqueBundleExtensions: Set<String> = [
         "app",
         "framework",
         "xcarchive",
@@ -187,6 +173,65 @@ public struct APFSCrawler: Sendable {
         )
 
         return items
+    }
+
+    public func statItem(at path: String) -> IndexedItem? {
+        let normalized = Self.normalizePath(path)
+        guard !normalized.isEmpty else { return nil }
+
+        let name = Self.lastPathComponent(of: normalized)
+        guard !name.isEmpty, !Self.ignoredEntryNames.contains(name) else {
+            return nil
+        }
+
+        let normalizedPrefixes = Self.normalizeExcludedPrefixes(config.excludedPathPrefixes)
+        guard !Self.isPathExcluded(normalized, prefixes: normalizedPrefixes) else {
+            return nil
+        }
+
+        var st = stat()
+        guard lstat(normalized, &st) == 0 else {
+            return nil
+        }
+
+        let fileType = st.st_mode & S_IFMT
+        let ext = Self.lowercaseExtension(of: name)
+
+        switch fileType {
+        case S_IFREG:
+            return IndexedItem(
+                path: normalized,
+                name: name,
+                kind: .file,
+                modifiedAt: Self.unixTimestamp(from: st.st_mtimespec),
+                size: Int64(max(0, st.st_size))
+            )
+        case S_IFDIR:
+            guard !config.excludedDirectoryNames.contains(name) else {
+                return nil
+            }
+            if ext == "app" {
+                let parentName = Self.lastPathComponent(of: Self.parentDirectory(of: normalized))
+                return Self.makeApplicationItem(
+                    path: normalized,
+                    bundleName: name,
+                    parentName: parentName,
+                    modifiedAt: Self.unixTimestamp(from: st.st_mtimespec)
+                )
+            }
+            return IndexedItem(
+                path: normalized,
+                name: name,
+                kind: .folder,
+                modifiedAt: Self.unixTimestamp(from: st.st_mtimespec),
+                size: 0
+            )
+        case S_IFLNK:
+            guard ext == "app" else { return nil }
+            return Self.statApplicationBundle(at: normalized)
+        default:
+            return nil
+        }
     }
 
     private func drainQueue(
@@ -731,7 +776,7 @@ public struct APFSCrawler: Sendable {
         )
     }
 
-    private static func makeApplicationItem(
+    static func makeApplicationItem(
         path: String,
         bundleName: String,
         parentName: String,
@@ -787,7 +832,7 @@ public struct APFSCrawler: Sendable {
         return false
     }
 
-    private static func normalizePath(_ path: String) -> String {
+    static func normalizePath(_ path: String) -> String {
         guard !path.isEmpty else { return "" }
         var end = path.endIndex
         while end > path.index(after: path.startIndex) && path[path.index(before: end)] == "/" {
@@ -804,7 +849,7 @@ public struct APFSCrawler: Sendable {
         return normalizePath(String(cString: resolved))
     }
 
-    private static func normalizeExcludedPrefixes(_ prefixes: [String]) -> [(exact: String, withSlash: String)] {
+    static func normalizeExcludedPrefixes(_ prefixes: [String]) -> [(exact: String, withSlash: String)] {
         prefixes.compactMap { raw in
             let normalized = normalizePath(raw)
             guard !normalized.isEmpty else { return nil }
@@ -813,7 +858,7 @@ public struct APFSCrawler: Sendable {
         }
     }
 
-    private static func isPathExcluded(
+    static func isPathExcluded(
         _ path: String,
         prefixes: [(exact: String, withSlash: String)]
     ) -> Bool {
@@ -825,14 +870,14 @@ public struct APFSCrawler: Sendable {
         return false
     }
 
-    private static func joinPath(parent: String, child: String) -> String {
+    static func joinPath(parent: String, child: String) -> String {
         if parent == "/" {
             return "/\(child)"
         }
         return "\(parent)/\(child)"
     }
 
-    private static func lastPathComponent(of path: String) -> String {
+    static func lastPathComponent(of path: String) -> String {
         guard !path.isEmpty, path != "/" else { return "" }
         guard let slashIndex = path.lastIndex(of: "/") else {
             return path
@@ -842,7 +887,7 @@ public struct APFSCrawler: Sendable {
         return String(path[nameStart...])
     }
 
-    private static func parentDirectory(of path: String) -> String {
+    static func parentDirectory(of path: String) -> String {
         guard !path.isEmpty, path != "/" else { return "" }
         guard let slashIndex = path.lastIndex(of: "/") else {
             return ""
@@ -853,7 +898,7 @@ public struct APFSCrawler: Sendable {
         return String(path[path.startIndex..<slashIndex])
     }
 
-    private static func lowercaseExtension(of name: String) -> String {
+    static func lowercaseExtension(of name: String) -> String {
         guard let dotIndex = name.lastIndex(of: "."), dotIndex > name.startIndex else {
             return ""
         }

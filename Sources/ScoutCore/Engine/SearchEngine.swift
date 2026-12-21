@@ -6,19 +6,8 @@ public final class SearchEngine: @unchecked Sendable {
     private static let metaFSEventIDKey = "fsevent_id"
     private static let metaEmbedderIDKey = "embedder_id"
     private static let embeddingBatchSize = 256
-    private static let ignoredEntryNames: Set<String> = [".", "..", ".DS_Store"]
-    private static let opaqueBundleExtensions: Set<String> = [
-        "app",
-        "framework",
-        "xcarchive",
-        "photoslibrary",
-        "appex",
-        "kext",
-        "bundle",
-        "xcodeproj",
-        "xcworkspace",
-        "playground",
-    ]
+    private static let ignoredEntryNames: Set<String> = APFSCrawler.ignoredEntryNames
+    private static let opaqueBundleExtensions: Set<String> = APFSCrawler.opaqueBundleExtensions
 
     public let config: SearchConfig
     public let database: IndexDatabase
@@ -27,6 +16,8 @@ public final class SearchEngine: @unchecked Sendable {
     public let embedder: any TextEmbedder
     public let documentExtractor: any DocumentExtractor
 
+    private let crawler: any FileSystemCrawler
+    private let watcherFactory: any FileSystemWatcherFactory
     private let weights: HybridRanker.Weights
     private let primarySource: IndexedFileSearchSource
     private let normalizedRoots: [String]
@@ -38,7 +29,7 @@ public final class SearchEngine: @unchecked Sendable {
     private var extraSources: [any SearchSource]
     private var status: IndexStatus = .idle(totalItems: 0, vectorItems: 0)
     private var statusHandler: (@Sendable (IndexStatus) -> Void)?
-    private var watcher: FSEventsWatcher?
+    private var watcher: (any FileSystemWatcher)?
     private var embedTask: Task<Void, Never>?
     private var rescanTask: Task<Void, Never>?
     private var rescanTaskID: UInt64 = 0
@@ -51,7 +42,9 @@ public final class SearchEngine: @unchecked Sendable {
         embedder: any TextEmbedder = HybridWordEmbedder(),
         documentExtractor: any DocumentExtractor = FilenameDocumentExtractor(),
         extraSources: [any SearchSource] = [],
-        weights: HybridRanker.Weights = .default
+        weights: HybridRanker.Weights = .default,
+        crawler: (any FileSystemCrawler)? = nil,
+        watcherFactory: any FileSystemWatcherFactory = FSEventsWatcherFactory()
     ) throws {
         self.config = config
         self.database = try IndexDatabase(path: config.databasePath)
@@ -59,6 +52,8 @@ public final class SearchEngine: @unchecked Sendable {
         self.vectorIndex = VectorIndex(dimension: embedder.dimension)
         self.embedder = embedder
         self.documentExtractor = documentExtractor
+        self.crawler = crawler ?? APFSCrawler(config: config)
+        self.watcherFactory = watcherFactory
         self.weights = weights
         self.extraSources = extraSources
         self.primarySource = IndexedFileSearchSource(
@@ -148,7 +143,7 @@ public final class SearchEngine: @unchecked Sendable {
     }
 
     public func stop() {
-        let resources = lock.withLock { () -> (FSEventsWatcher?, Task<Void, Never>?, Task<Void, Never>?) in
+        let resources = lock.withLock { () -> ((any FileSystemWatcher)?, Task<Void, Never>?, Task<Void, Never>?) in
             lifecycleGeneration &+= 1
             let currentWatcher = watcher
             let currentEmbedTask = embedTask
@@ -253,7 +248,7 @@ public final class SearchEngine: @unchecked Sendable {
     // MARK: - Crawl & Sync
 
     private func beginNewGeneration(cancelRescan: Bool) -> UInt64 {
-        let resources = lock.withLock { () -> (UInt64, FSEventsWatcher?, Task<Void, Never>?, Task<Void, Never>?) in
+        let resources = lock.withLock { () -> (UInt64, (any FileSystemWatcher)?, Task<Void, Never>?, Task<Void, Never>?) in
             lifecycleGeneration &+= 1
             let generation = lifecycleGeneration
             let oldWatcher = watcher
@@ -287,10 +282,10 @@ public final class SearchEngine: @unchecked Sendable {
     private func performCrawlAndSync(generation: UInt64) async {
         guard isCurrent(generation), !Task.isCancelled else { return }
 
-        let preCrawlEventID = FSEventsWatcher.currentSystemEventID()
+        let preCrawlEventID = watcherFactory.currentEventID()
         emitStatus(.crawling(discovered: 0))
 
-        let crawler = APFSCrawler(config: config)
+        let activeCrawler = self.crawler
         let onProgress: @Sendable (Int) -> Void = { [weak self] discovered in
             guard let self, self.isCurrent(generation) else { return }
             self.emitStatus(.crawling(discovered: discovered))
@@ -298,8 +293,8 @@ public final class SearchEngine: @unchecked Sendable {
         let shouldCancel: @Sendable () -> Bool = { [weak self] in
             Task.isCancelled || self?.isCurrent(generation) != true
         }
-        let crawlTask = Task.detached(priority: .utility) { () -> APFSCrawler.CrawlResult in
-            crawler.crawl(onProgress: onProgress, shouldCancel: shouldCancel)
+        let crawlTask = Task.detached(priority: .utility) { () -> CrawlResult in
+            activeCrawler.crawl(onProgress: onProgress, shouldCancel: shouldCancel)
         }
 
         let crawlResult = await withTaskCancellationHandler {
@@ -388,9 +383,10 @@ public final class SearchEngine: @unchecked Sendable {
     }
 
     private func startWatcher(sinceEventID: UInt64, generation: UInt64) -> Bool {
-        let newWatcher = FSEventsWatcher(
+        let newWatcher = watcherFactory.makeWatcher(
             roots: config.roots,
-            sinceEventID: sinceEventID
+            sinceEventID: sinceEventID,
+            latency: 0.35
         ) { [weak self] batch in
             guard let self else { return }
             self.eventQueue.async {
@@ -569,20 +565,19 @@ public final class SearchEngine: @unchecked Sendable {
             return
         }
 
-        var st = stat()
-        guard lstat(normalized, &st) == 0 else { return }
+        guard let selfItem = crawler.statItem(at: normalized) else { return }
 
         let relativeDepth = relativeDepthFromRoot(path: normalized, root: root)
-        let fileType = st.st_mode & S_IFMT
+        let isDirectory = selfItem.kind == .folder || selfItem.kind == .application
 
-        guard !isExcluded(path: normalized, isDirectory: fileType == S_IFDIR) else { return }
+        guard !isExcluded(path: normalized, isDirectory: isDirectory) else { return }
 
         var itemsToUpsert: [IndexedItem] = []
 
         if !isRootDirectory {
             switch evaluatePath(normalized) {
-            case let .upsert(selfItem):
-                itemsToUpsert.append(selfItem)
+            case let .upsert(selfEvaluated):
+                itemsToUpsert.append(selfEvaluated)
             case .remove, .ignore:
                 break
             }
@@ -592,7 +587,7 @@ public final class SearchEngine: @unchecked Sendable {
         let dirExt = Self.lowercaseExtension(of: dirName)
         let isOpaque = Self.opaqueBundleExtensions.contains(dirExt)
 
-        if fileType == S_IFDIR && !isOpaque && !config.excludedDirectoryNames.contains(dirName) {
+        if selfItem.kind == .folder && !isOpaque && !config.excludedDirectoryNames.contains(dirName) {
             let remainingDepth: Int?
             if isRootDirectory {
                 remainingDepth = config.maxDepth
@@ -604,7 +599,6 @@ public final class SearchEngine: @unchecked Sendable {
             }
 
             if let remainingDepth {
-                let crawler = APFSCrawler(config: config)
                 let crawled = crawler.crawlDirectory(
                     at: normalized,
                     maxDepth: remainingDepth,
@@ -829,69 +823,10 @@ public final class SearchEngine: @unchecked Sendable {
             return .remove(normalized)
         }
 
-        var st = stat()
-        guard lstat(normalized, &st) == 0 else {
+        guard let item = crawler.statItem(at: normalized) else {
             return .remove(normalized)
         }
-
-        let fileType = st.st_mode & S_IFMT
-        if isExcluded(path: normalized, isDirectory: fileType == S_IFDIR) {
-            return .remove(normalized)
-        }
-        let ext = Self.lowercaseExtension(of: name)
-
-        switch fileType {
-        case S_IFREG:
-            return .upsert(
-                IndexedItem(
-                    path: normalized,
-                    name: name,
-                    kind: .file,
-                    modifiedAt: Self.unixTimestamp(from: st.st_mtimespec),
-                    size: Int64(max(0, st.st_size))
-                )
-            )
-        case S_IFDIR:
-            if ext == "app" {
-                let parentName = Self.lastPathComponent(of: Self.parentDirectory(of: normalized))
-                return .upsert(
-                    Self.makeApplicationItem(
-                        path: normalized,
-                        bundleName: name,
-                        parentName: parentName,
-                        modifiedAt: Self.unixTimestamp(from: st.st_mtimespec)
-                    )
-                )
-            }
-            return .upsert(
-                IndexedItem(
-                    path: normalized,
-                    name: name,
-                    kind: .folder,
-                    modifiedAt: Self.unixTimestamp(from: st.st_mtimespec),
-                    size: 0
-                )
-            )
-        case S_IFLNK:
-            guard ext == "app" else { return .remove(normalized) }
-            var targetStat = stat()
-            guard stat(normalized, &targetStat) == 0,
-                  (targetStat.st_mode & S_IFMT) == S_IFDIR
-            else {
-                return .remove(normalized)
-            }
-            let parentName = Self.lastPathComponent(of: Self.parentDirectory(of: normalized))
-            return .upsert(
-                Self.makeApplicationItem(
-                    path: normalized,
-                    bundleName: name,
-                    parentName: parentName,
-                    modifiedAt: Self.unixTimestamp(from: targetStat.st_mtimespec)
-                )
-            )
-        default:
-            return .remove(normalized)
-        }
+        return .upsert(item)
     }
 
     private func logicalPath(for rawPath: String) -> String {
@@ -1004,43 +939,6 @@ public final class SearchEngine: @unchecked Sendable {
             map[item.path] = item.id
         }
         return map
-    }
-
-    private static func makeApplicationItem(
-        path: String,
-        bundleName: String,
-        parentName: String,
-        modifiedAt: Double
-    ) -> IndexedItem {
-        let displayName: String
-        if bundleName.count > 4 && bundleName.lowercased().hasSuffix(".app") {
-            displayName = String(bundleName.dropLast(4))
-        } else {
-            displayName = bundleName
-        }
-        let lowercaseName = displayName.lowercased()
-        let lowercasePath = path.lowercased()
-        let charMask =
-            PathTokenizer.charMask(for: lowercaseName)
-            | PathTokenizer.charMask(for: lowercasePath)
-
-        return IndexedItem(
-            id: 0,
-            path: path,
-            name: displayName,
-            lowercaseName: lowercaseName,
-            lowercasePath: lowercasePath,
-            parentName: parentName,
-            ext: "app",
-            kind: .application,
-            modifiedAt: modifiedAt,
-            size: 0,
-            charMask: charMask
-        )
-    }
-
-    private static func unixTimestamp(from ts: timespec) -> Double {
-        Double(ts.tv_sec) + Double(ts.tv_nsec) / 1_000_000_000.0
     }
 
     private static func normalizePath(_ path: String) -> String {
