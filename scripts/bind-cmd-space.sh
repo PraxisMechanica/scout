@@ -9,12 +9,14 @@ usage() {
     cat <<'EOF'
 Usage: ./scripts/bind-cmd-space.sh <mode>
 
-Manages macOS Spotlight's symbolic hotkey 64 (⌘ + Space).
+Manages macOS Spotlight's symbolic hotkey 64 (⌘ + Space ↔ ⌥ + Space).
 
 Modes (exactly one required):
-  --status     Read-only: report whether Spotlight owns ⌘ + Space
-  --takeover   Disable Spotlight hotkey 64 and reload symbolic hotkeys
-  --restore    Re-enable Spotlight hotkey 64 and reload symbolic hotkeys
+  --status     Read-only: report whether Spotlight owns ⌘ + Space, ⌥ + Space, or is disabled/custom
+  --takeover   Swap Spotlight hotkey 64 to ⌥ + Space (keeps Spotlight usable) and reload
+  --swap       Alias for --takeover
+  --disable    Disable Spotlight hotkey 64 completely and reload
+  --restore    Restore Spotlight hotkey 64 to ⌘ + Space and reload
   -h, --help   Show this help message
 EOF
 }
@@ -31,7 +33,7 @@ case "$MODE" in
         usage
         exit 0
         ;;
-    --status|--takeover|--restore)
+    --status|--takeover|--swap|--disable|--restore)
         ;;
     *)
         echo "Error: Unknown option: $MODE" >&2
@@ -49,6 +51,7 @@ import sys
 domain, plist_path = sys.argv[1], sys.argv[2]
 HOTKEY_ID = "64"
 SPACE_KEY_CODE = 49
+OPT_MASK = 1 << 19
 CMD_MASK = 1 << 20
 RELEVANT_MASK = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20)  # shift|ctrl|opt|cmd
 
@@ -99,9 +102,16 @@ params = value.get("parameters") if isinstance(value, dict) else None
 if isinstance(params, list) and len(params) >= 3:
     key_code, mods = params[1], params[2]
     if isinstance(key_code, int) and isinstance(mods, int):
-        if key_code != SPACE_KEY_CODE or (mods & RELEVANT_MASK) != CMD_MASK:
+        masked = mods & RELEVANT_MASK
+        if key_code == SPACE_KEY_CODE and masked == OPT_MASK:
             print(
-                f"Spotlight hotkey 64 is rebound (parameters={tuple(params)}); "
+                f"Spotlight is on ⌥ + Space (symbolic hotkey 64 enabled, parameters={tuple(params)}); "
+                "⌘ + Space is available for Scout."
+            )
+            sys.exit(0)
+        if key_code != SPACE_KEY_CODE or masked != CMD_MASK:
+            print(
+                f"Spotlight shortcut disabled / custom (parameters={tuple(params)}); "
                 "⌘ + Space is available for Scout."
             )
             sys.exit(0)
@@ -117,22 +127,33 @@ cleanup() {
 }
 trap cleanup EXIT
 
-TARGET_ENABLED="false"
-if [[ "$MODE" == "--restore" ]]; then
-    TARGET_ENABLED="true"
-fi
+ACTION="swap"
+case "$MODE" in
+    --takeover|--swap)
+        ACTION="swap"
+        ;;
+    --disable)
+        ACTION="disable"
+        ;;
+    --restore)
+        ACTION="restore"
+        ;;
+esac
 
-python3 - "$DOMAIN" "$PLIST_PATH" "$TMP_PLIST" "$TARGET_ENABLED" <<'PY'
+python3 - "$DOMAIN" "$PLIST_PATH" "$TMP_PLIST" "$ACTION" <<'PY'
 import os
 import plistlib
 import subprocess
 import sys
 
-domain, plist_path, out_path, enabled_str = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-enabled = enabled_str == "true"
+domain, plist_path, out_path, action = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
-DEFAULT_VALUE = {
+CMD_SPACE_VALUE = {
     "parameters": [32, 49, 1048576],
+    "type": "standard",
+}
+OPT_SPACE_VALUE = {
+    "parameters": [32, 49, 524288],
     "type": "standard",
 }
 
@@ -168,16 +189,12 @@ if hotkeys is None:
 elif not isinstance(hotkeys, dict):
     raise SystemExit("Invalid AppleSymbolicHotKeys dictionary")
 
-if enabled:
-    existing = hotkeys.get("64")
-    if isinstance(existing, dict):
-        existing["enabled"] = True
-        existing.setdefault("value", dict(DEFAULT_VALUE))
-        hotkeys["64"] = existing
-    else:
-        hotkeys["64"] = {"enabled": True, "value": dict(DEFAULT_VALUE)}
+if action == "swap":
+    hotkeys["64"] = {"enabled": True, "value": dict(OPT_SPACE_VALUE)}
+elif action == "disable":
+    hotkeys["64"] = {"enabled": False, "value": dict(CMD_SPACE_VALUE)}
 else:
-    hotkeys["64"] = {"enabled": False, "value": dict(DEFAULT_VALUE)}
+    hotkeys["64"] = {"enabled": True, "value": dict(CMD_SPACE_VALUE)}
 
 root["AppleSymbolicHotKeys"] = hotkeys
 
@@ -194,8 +211,14 @@ if [[ ! -x "$ACTIVATE_SETTINGS" ]]; then
 fi
 "$ACTIVATE_SETTINGS" -u
 
-if [[ "$MODE" == "--takeover" ]]; then
-    echo "Disabled Spotlight symbolic hotkey 64. ⌘ + Space is now available for Scout."
-else
-    echo "Restored Spotlight symbolic hotkey 64 (enabled = true)."
-fi
+case "$ACTION" in
+    swap)
+        echo "Moved Spotlight symbolic hotkey 64 to ⌥ + Space. ⌘ + Space is now available for Scout."
+        ;;
+    disable)
+        echo "Disabled Spotlight symbolic hotkey 64. ⌘ + Space is now available for Scout."
+        ;;
+    restore)
+        echo "Restored Spotlight symbolic hotkey 64 to ⌘ + Space (enabled = true)."
+        ;;
+esac

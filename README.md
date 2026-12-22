@@ -15,11 +15,11 @@ The table below compares Scout with [macOS Spotlight](https://support.apple.com/
 | Index source | Direct Apple File System (APFS) `getattrlistbulk` crawl with warm-start `FSEvents` catch-up from SQLite `fsevent_id` into Write-Ahead Logging (WAL) storage | Shared macOS metadata daemon (`mds` and `mdworker`) | macOS Spotlight index and extension-specific sources |
 | Matching and ranking | Trigram inverted index, fuzzy acronym and typo matching, offline vector similarity, prefix filters, and local frecency | System metadata relevance blended with category and web suggestions | Fuzzy matching across installed commands, extensions, and Spotlight file results |
 | Network and accounts | Zero network requests and zero user accounts | Optional web, Siri, and Apple service suggestions | Optional cloud sync, user accounts, and hosted services |
-| Scope | Local applications, folders, and files, plus an optional local `SearchSource` protocol | System-wide files, mail, photos, contacts, calculations, and web results | Productivity suite with extensions, clipboard history, window management, snippets, and hosted artificial intelligence (AI) integrations |
+| Scope | Local applications, folders, files, macOS System Settings panes, and offline calculations, plus an optional local `SearchSource` protocol | System-wide files, mail, photos, contacts, calculations, and web results | Productivity suite with extensions, clipboard history, window management, snippets, and hosted artificial intelligence (AI) integrations |
 | Bundle size | 1.2 MB signed macOS application bundle | Built into macOS | Large desktop application bundle with extension runtime |
 | License | MIT | Proprietary (Apple macOS) | Proprietary (free tier and paid plans) |
 
-[macOS Spotlight](https://support.apple.com/guide/mac-help/find-what-you-need-with-spotlight-mchlp1008/mac) handles broad system search through the shared macOS metadata daemon (`mds` and `mdworker`). Because `mds` mixes local files with web suggestions and system categories while scheduling indexing globally, searches in developer directories can stall or miss recently created files. Scout crawls configured roots directly with APFS `getattrlistbulk`, tracks changes incrementally with `FSEvents` (resuming from the last persisted `fsevent_id` on restart to skip full re-crawling), stores its SQLite WAL index locally (`~/Library/Application Support/Scout/index.sqlite3`), and ranks matches deterministically across local applications, folders, and files.
+[macOS Spotlight](https://support.apple.com/guide/mac-help/find-what-you-need-with-spotlight-mchlp1008/mac) handles broad system search through the shared macOS metadata daemon (`mds` and `mdworker`). Because `mds` mixes local files with web suggestions and system categories while scheduling indexing globally, searches in developer directories can stall or miss recently created files. Scout crawls configured roots directly with APFS `getattrlistbulk`, skips hidden dot-directories (such as `.cache` and `.worktrees`) by default while keeping regular dotfiles (such as `.zshrc`) indexed, tracks changes incrementally with `FSEvents` (resuming from the last persisted `fsevent_id` on restart to skip full re-crawling), stores its SQLite WAL index locally (`~/Library/Application Support/Scout/index.sqlite3`), and ranks matches deterministically across local applications, folders, and files.
 
 [Raycast](https://www.raycast.com/) is a broad productivity suite offering extensions, cloud accounts, clipboard history, window management, snippets, and hosted AI integrations. Scout focuses strictly on local search and launching. It ships as a 1.2 MB native Swift binary with zero external dependencies and zero network requests, and it exposes a minimal protocol seam (`SearchSource`) for optional local extensions such as file-content search.
 
@@ -42,6 +42,12 @@ Scout pairs Apple's built-in `NaturalLanguage` English word embeddings (300 dime
 
 ![Scout offline semantic search](docs/demo-semantic.gif)
 
+### System Settings Panes and Offline Calculator
+
+Scout discovers macOS System Settings panes dynamically from ExtensionKit `.appex` bundles under `/System/Library/ExtensionKit/Extensions`, reading each bundle's native `.searchTerms` plist alongside everyday synonyms (such as `"time zone"` for Date & Time or `"full disk access"` for Privacy & Security). Selecting a pane opens it directly via its `x-apple.systempreferences:` Uniform Resource Locator (URL).
+
+Scout also includes a pure-Swift offline calculator built with a recursive-descent parser. It evaluates arithmetic, right-associative exponents (`2 ^ 3 ^ 2`), thousands separators, and percentages (such as `15% of 85` and `100 + 15%`) locally with zero network calls or script evaluation, and pressing `↩` copies the formatted result to the clipboard.
+
 ### Prefix Filters and Keyboard Navigation
 
 Prefix filters restrict a query to a single item kind before ranking runs:
@@ -49,6 +55,8 @@ Prefix filters restrict a query to a single item kind before ranking runs:
 - `app:` restricts results to `.app` bundles.
 - `dir:` or `folder:` restricts results to folders.
 - `file:` restricts results to regular files.
+- `setting:`, `settings:`, or `pref:` restricts results to macOS System Settings panes.
+- `calc:` evaluates the remaining text with the offline calculator.
 
 The recording below steps through `app:ter`, `dir:fin`, and `file:arch` inside the sample directory.
 
@@ -58,12 +66,12 @@ Use these keyboard shortcuts while Scout is active:
 
 | Shortcut | Action |
 | --- | --- |
-| `⌘Space` | Toggle Scout when reclaimed from Spotlight |
-| `⌥Space` | Toggle Scout using the fallback hotkey |
+| `⌘Space` | Toggle Scout when swapped with Spotlight |
+| `⌥Space` | Toggle Spotlight when swapped, or toggle Scout as fallback |
 | `↑` / `↓` or `⌃N` / `⌃P` | Move selection |
-| `↩` | Open selected item |
-| `⌘↩` | Reveal selected item in Finder |
-| `⌥↩` | Copy full path |
+| `↩` | Open selected item, open System Settings pane, or copy calculator result |
+| `⌘↩` | Reveal selected item in Finder, open System Settings pane, or copy calculator result |
+| `⌥↩` | Copy full path, settings URL, or calculator result |
 | `⌘Y` | Toggle QuickLook preview |
 | `⌘1`–`⌘9` | Open result at position 1–9 |
 | `⌘,` | Open Settings |
@@ -115,20 +123,22 @@ Build universal `.dmg` and `.zip` artifacts with Developer ID signing, then subm
 
 A Homebrew Cask template for release taps is available at [`packaging/homebrew/scout.rb`](packaging/homebrew/scout.rb).
 
-### Replace Spotlight on `⌘ + Space`
+### Swap `⌘ + Space` and `⌥ + Space` with Spotlight
 
 Scout leaves macOS Spotlight intact on first launch, opens the search head-up display (HUD) automatically once, and binds `⌥ + Space` immediately:
 
-- Click **Use `⌘Space`** in the HUD banner, or toggle **Replace Spotlight on `⌘ + Space`** in the menu bar item or `⌘,` **Settings**, to reclaim symbolic hotkey `64` from Spotlight.
-- **Restore Spotlight when Scout quits** is enabled by default, so quitting Scout restores Spotlight's `⌘ + Space` binding automatically unless you disable that option.
-- Disable **Replace Spotlight on `⌘ + Space`** at any time to restore Spotlight immediately while keeping `⌥ + Space` available.
+- Click **Use `⌘Space`** in the HUD banner, or toggle **Use `⌘ + Space` for Scout** in the menu bar item or `⌘,` **Settings**, to move macOS Spotlight symbolic hotkey `64` to `⌥ + Space` so native Spotlight stays available one chord away.
+- Toggle **Move Spotlight to `⌥ + Space`** off inside `⌘,` **Settings** if you prefer to disable Spotlight hotkey `64` completely and bind `⌥ + Space` for Scout.
+- **Restore Spotlight on `⌘ + Space` when Scout quits** is enabled by default, so quitting Scout restores Spotlight's original `⌘ + Space` binding automatically.
+- Disable **Use `⌘ + Space` for Scout** at any time to restore Spotlight immediately while keeping `⌥ + Space` available for Scout.
 
 Inspect or update the hotkey binding from the Command-Line Interface (CLI) with the bundled script:
 
 ```bash
 ./scripts/bind-cmd-space.sh --status    # Read-only status check
-./scripts/bind-cmd-space.sh --takeover  # Disable Spotlight hotkey 64
-./scripts/bind-cmd-space.sh --restore   # Re-enable Spotlight hotkey 64
+./scripts/bind-cmd-space.sh --swap      # Move Spotlight hotkey 64 to ⌥ + Space (alias: --takeover)
+./scripts/bind-cmd-space.sh --disable   # Disable Spotlight hotkey 64 completely
+./scripts/bind-cmd-space.sh --restore   # Restore Spotlight hotkey 64 to ⌘ + Space
 ```
 
 ## Extensibility, Recording Demos, and License

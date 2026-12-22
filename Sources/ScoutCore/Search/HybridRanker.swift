@@ -51,6 +51,7 @@ public enum HybridRanker {
 
     private struct MergeKey: Hashable {
         let path: String
+        let distinctSource: MatchSource?
         let snippet: String?
     }
 
@@ -115,7 +116,7 @@ public enum HybridRanker {
 
             let matchSource: MatchSource
             if hasLexical {
-                matchSource = candidate.item.kind == .application ? .application : .filename
+                matchSource = defaultMatchSource(for: candidate.item.kind)
             } else {
                 matchSource = .semanticFilename
             }
@@ -157,10 +158,21 @@ public enum HybridRanker {
                 if let kindFilter, match.item.kind != kindFilter {
                     continue
                 }
-                let key = MergeKey(
-                    path: match.item.path,
-                    snippet: match.matchSource == .fileContent ? match.snippet : nil
-                )
+                let key: MergeKey
+                switch match.matchSource {
+                case .fileContent, .systemSetting, .calculator:
+                    key = MergeKey(
+                        path: match.item.path,
+                        distinctSource: match.matchSource,
+                        snippet: match.snippet
+                    )
+                case .application, .filename, .semanticFilename:
+                    key = MergeKey(
+                        path: match.item.path,
+                        distinctSource: nil,
+                        snippet: nil
+                    )
+                }
                 if let existing = bestByKey[key] {
                     if isBetterMergedMatch(match, than: existing) {
                         bestByKey[key] = match
@@ -231,8 +243,21 @@ public enum HybridRanker {
                 frecencyScore: frecencyScore,
                 matchedRanges: [],
                 snippet: nil,
-                matchSource: candidate.item.kind == .application ? .application : .filename
+                matchSource: defaultMatchSource(for: candidate.item.kind)
             )
+        }
+    }
+
+    private static func defaultMatchSource(for kind: ItemKind) -> MatchSource {
+        switch kind {
+        case .application:
+            return .application
+        case .systemSetting:
+            return .systemSetting
+        case .calculator:
+            return .calculator
+        case .folder, .file:
+            return .filename
         }
     }
 

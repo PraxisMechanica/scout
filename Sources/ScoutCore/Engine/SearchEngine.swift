@@ -22,6 +22,7 @@ public final class SearchEngine: @unchecked Sendable {
     private let weights: HybridRanker.Weights
     private let primarySource: IndexedFileSearchSource
     private let normalizedRoots: [String]
+    private let normalizedRootSet: Set<String>
     private let rootMappings: [(logical: String, canonical: String)]
     private let normalizedExcludedPrefixes: [(exact: String, withSlash: String)]
     private let configFingerprint: String
@@ -78,6 +79,7 @@ public final class SearchEngine: @unchecked Sendable {
             }
         }
         self.normalizedRoots = roots
+        self.normalizedRootSet = Set(roots)
         self.rootMappings = mappings.sorted { $0.canonical.count > $1.canonical.count }
         self.normalizedExcludedPrefixes = config.excludedPathPrefixes.compactMap { raw in
             let normalized = Self.normalizePath(raw)
@@ -617,7 +619,7 @@ public final class SearchEngine: @unchecked Sendable {
         let dirExt = Self.lowercaseExtension(of: dirName)
         let isOpaque = Self.opaqueBundleExtensions.contains(dirExt)
 
-        if selfItem.kind == .folder && !isOpaque && !config.excludedDirectoryNames.contains(dirName) {
+        if selfItem.kind == .folder && !isOpaque && !isExcludedDirectory(name: dirName, path: normalized) {
             let remainingDepth: Int?
             if isRootDirectory {
                 remainingDepth = config.maxDepth
@@ -894,7 +896,20 @@ public final class SearchEngine: @unchecked Sendable {
         if isPathExcluded(path) {
             return true
         }
-        if isDirectory && config.excludedDirectoryNames.contains(Self.lastPathComponent(of: path)) {
+        if isDirectory && isExcludedDirectory(name: Self.lastPathComponent(of: path), path: path) {
+            return true
+        }
+        return false
+    }
+
+    private func isExcludedDirectory(name: String, path: String) -> Bool {
+        if config.excludedDirectoryNames.contains(name) {
+            return true
+        }
+        if config.skipHiddenDirectories
+            && APFSCrawler.isHiddenDirectoryName(name)
+            && !normalizedRootSet.contains(path)
+        {
             return true
         }
         return false
@@ -914,9 +929,11 @@ public final class SearchEngine: @unchecked Sendable {
         let startIndex = root == "/" ? path.index(after: path.startIndex) : path.index(path.startIndex, offsetBy: root.count + 1)
         let components = path[startIndex...].split(separator: "/").map(String.init)
         let limit = includeSelf ? components.count : max(0, components.count - 1)
+        var ancestorPath = root
         for idx in 0..<limit {
             let component = components[idx]
-            if config.excludedDirectoryNames.contains(component) {
+            ancestorPath = ancestorPath == "/" ? "/\(component)" : "\(ancestorPath)/\(component)"
+            if isExcludedDirectory(name: component, path: ancestorPath) {
                 return true
             }
             let ext = Self.lowercaseExtension(of: component)
@@ -969,13 +986,15 @@ public final class SearchEngine: @unchecked Sendable {
             let excludedPathPrefixes: [String]
             let maxDepth: Int
             let maxIndexedItems: Int
+            let skipHiddenDirectories: Bool
         }
         let payload = Payload(
             roots: config.roots,
             excludedDirectoryNames: config.excludedDirectoryNames.sorted(),
             excludedPathPrefixes: config.excludedPathPrefixes.sorted(),
             maxDepth: config.maxDepth,
-            maxIndexedItems: config.maxIndexedItems
+            maxIndexedItems: config.maxIndexedItems,
+            skipHiddenDirectories: config.skipHiddenDirectories
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -990,6 +1009,7 @@ public final class SearchEngine: @unchecked Sendable {
             config.excludedPathPrefixes.sorted().joined(separator: "\0"),
             String(config.maxDepth),
             String(config.maxIndexedItems),
+            String(config.skipHiddenDirectories),
         ].joined(separator: "\u{1}")
     }
 

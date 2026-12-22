@@ -105,7 +105,11 @@ final class SearchViewModel: ObservableObject {
         guard matches.indices.contains(selectedIndex) else {
             return nil
         }
-        return URL(fileURLWithPath: matches[selectedIndex].item.path)
+        let item = matches[selectedIndex].item
+        if item.kind == .calculator || item.kind == .systemSetting {
+            return nil
+        }
+        return URL(fileURLWithPath: item.path)
     }
 
     var activeBanner: SearchHUDBanner? {
@@ -205,27 +209,57 @@ final class SearchViewModel: ObservableObject {
 
     func openMatch(at index: Int? = nil) {
         guard let target = resolveIndex(index) else { return }
-        let item = matches[target].item
-        engine.recordSelection(query: query, item: item)
-        NSWorkspace.shared.open(URL(fileURLWithPath: item.path))
+        let match = matches[target]
+        if let copyValue = match.copyValue {
+            copyToPasteboard(copyValue)
+            showToast("Copied \(copyValue)")
+            return
+        }
+        if let urlString = match.actionURL, let url = URL(string: urlString) {
+            engine.recordSelection(query: query, item: match.item)
+            NSWorkspace.shared.open(url)
+            onHidePanel?()
+            return
+        }
+        engine.recordSelection(query: query, item: match.item)
+        NSWorkspace.shared.open(URL(fileURLWithPath: match.item.path))
         onHidePanel?()
     }
 
     func revealInFinder(at index: Int? = nil) {
         guard let target = resolveIndex(index) else { return }
-        let item = matches[target].item
-        engine.recordSelection(query: query, item: item)
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
+        let match = matches[target]
+        if match.item.kind == .calculator {
+            copyPath(at: target)
+            return
+        }
+        if match.item.kind == .systemSetting,
+           let urlString = match.actionURL,
+           let url = URL(string: urlString)
+        {
+            engine.recordSelection(query: query, item: match.item)
+            NSWorkspace.shared.open(url)
+            onHidePanel?()
+            return
+        }
+        engine.recordSelection(query: query, item: match.item)
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: match.item.path)])
         onHidePanel?()
     }
 
     func copyPath(at index: Int? = nil) {
         guard let target = resolveIndex(index) else { return }
-        let item = matches[target].item
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(item.path, forType: .string)
-        showToast("Copied path")
+        let match = matches[target]
+        if let copyValue = match.copyValue {
+            copyToPasteboard(copyValue)
+            showToast("Copied \(copyValue)")
+        } else if let urlString = match.actionURL {
+            copyToPasteboard(urlString)
+            showToast("Copied settings URL")
+        } else {
+            copyToPasteboard(match.item.path)
+            showToast("Copied path")
+        }
     }
 
     func setReplaceSpotlightCmdSpace(_ enabled: Bool) {
@@ -233,6 +267,17 @@ final class SearchViewModel: ObservableObject {
             takeOverCmdSpace()
         } else {
             restoreSpotlightCmdSpace()
+        }
+    }
+
+    func setRebindSpotlightToOptionSpace(_ enabled: Bool) {
+        settings.rebindSpotlightToOptionSpace = enabled
+        settingsErrorMessage = nil
+        if settings.replaceSpotlightCmdSpace {
+            onHotkeysChanged?()
+            takeOverCmdSpace()
+        } else {
+            onHotkeysChanged?()
         }
     }
 
@@ -271,17 +316,22 @@ final class SearchViewModel: ObservableObject {
         guard settings.replaceSpotlightCmdSpace else { return }
         guard SpotlightHotkeyHelper.currentState() == .spotlightOwnsCmdSpace else { return }
 
+        let shouldRebindToOption = settings.rebindSpotlightToOptionSpace
         hotkeyTask?.cancel()
         hotkeyTask = Task { @MainActor [weak self] in
             do {
-                try await SpotlightHotkeyHelper.disableSpotlightCmdSpaceAsync()
+                if shouldRebindToOption {
+                    try await SpotlightHotkeyHelper.swapSpotlightToOptionSpaceAsync()
+                } else {
+                    try await SpotlightHotkeyHelper.disableSpotlightCmdSpaceAsync()
+                }
                 guard !Task.isCancelled, let self else { return }
                 self.spotlightState = SpotlightHotkeyHelper.currentState()
                 self.onHotkeysChanged?()
                 self.notifyDesiredHeight()
             } catch {
                 guard !Task.isCancelled, let self else { return }
-                self.spotlightState = .spotlightOwnsCmdSpace
+                self.spotlightState = SpotlightHotkeyHelper.currentState()
                 self.notifyDesiredHeight()
             }
         }
@@ -291,18 +341,29 @@ final class SearchViewModel: ObservableObject {
         settings.replaceSpotlightCmdSpace = true
         dismissedSpotlightBanner = false
         settingsErrorMessage = nil
+        let shouldRebindToOption = settings.rebindSpotlightToOptionSpace
+        if shouldRebindToOption {
+            onHotkeysChanged?()
+        }
         hotkeyTask?.cancel()
         hotkeyTask = Task { @MainActor [weak self] in
             do {
-                try await SpotlightHotkeyHelper.disableSpotlightCmdSpaceAsync()
+                if shouldRebindToOption {
+                    try await SpotlightHotkeyHelper.swapSpotlightToOptionSpaceAsync()
+                } else {
+                    try await SpotlightHotkeyHelper.disableSpotlightCmdSpaceAsync()
+                }
                 guard !Task.isCancelled, let self else { return }
                 self.spotlightState = SpotlightHotkeyHelper.currentState()
                 self.onHotkeysChanged?()
                 self.notifyDesiredHeight()
-                self.showToast("⌘ + Space bound to Scout")
+                let toast = shouldRebindToOption
+                    ? "⌘Space → Scout · ⌥Space → Spotlight"
+                    : "⌘ + Space bound to Scout"
+                self.showToast(toast, duration: 2.0)
             } catch {
                 guard !Task.isCancelled, let self else { return }
-                self.spotlightState = .spotlightOwnsCmdSpace
+                self.spotlightState = SpotlightHotkeyHelper.currentState()
                 self.settingsErrorMessage = error.localizedDescription
                 self.onHotkeysChanged?()
                 self.notifyDesiredHeight()
@@ -323,7 +384,7 @@ final class SearchViewModel: ObservableObject {
                 self.spotlightState = SpotlightHotkeyHelper.currentState()
                 self.onHotkeysChanged?()
                 self.notifyDesiredHeight()
-                self.showToast("Spotlight restored on ⌘ + Space (use ⌥ + Space for Scout)", duration: 2.5)
+                self.showToast("⌘Space → Spotlight · ⌥Space → Scout", duration: 2.5)
             } catch {
                 guard !Task.isCancelled, let self else { return }
                 self.spotlightState = SpotlightHotkeyHelper.currentState()
@@ -384,6 +445,12 @@ final class SearchViewModel: ObservableObject {
     }
 
     // MARK: - Private helpers
+
+    private func copyToPasteboard(_ string: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(string, forType: .string)
+    }
 
     private func resolveIndex(_ index: Int?) -> Int? {
         let target = index ?? selectedIndex

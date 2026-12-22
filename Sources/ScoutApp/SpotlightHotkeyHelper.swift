@@ -2,11 +2,13 @@ import AppKit
 import CoreFoundation
 import Foundation
 
-/// State of macOS Spotlight's global `⌘ + Space` symbolic hotkey (ID `64`).
+/// State of macOS Spotlight's global symbolic hotkey (ID `64`).
 public enum SpotlightShortcutState: Sendable, Equatable {
     /// Key `"64"` is absent (macOS default) or enabled and bound to `⌘ + Space`.
     case spotlightOwnsCmdSpace
-    /// Key `"64"` is disabled or rebound away from `⌘ + Space`.
+    /// Key `"64"` is enabled and bound to `⌥ + Space` (`modifierFlags == 524288`).
+    case spotlightOnOptionSpace
+    /// Key `"64"` is disabled or rebound to another non-`⌘Space`/non-`⌥Space` key.
     case availableForScout
 }
 
@@ -44,6 +46,7 @@ public enum SpotlightHotkeyHelper: Sendable {
 
     private static let spaceASCII = 32
     private static let spaceKeyCode = 49
+    private static let optionModifierRaw = 524_288
     private static let commandModifierRaw = 1_048_576
     private static let standardType = "standard"
 
@@ -91,7 +94,23 @@ public enum SpotlightHotkeyHelper: Sendable {
 
         let modifiers = NSEvent.ModifierFlags(rawValue: UInt(modifierFlags))
             .intersection(relevantModifiers)
-        return modifiers == .command ? .spotlightOwnsCmdSpace : .availableForScout
+        if modifiers == .command {
+            return .spotlightOwnsCmdSpace
+        }
+        if modifiers == .option {
+            return .spotlightOnOptionSpace
+        }
+        return .availableForScout
+    }
+
+    /// Rebinds Spotlight's symbolic hotkey (`"64"`) to `⌥ + Space` so Spotlight remains
+    /// usable while freeing `⌘ + Space` for Scout, and reloads symbolic hotkeys.
+    ///
+    /// Call only in response to an explicit user action.
+    public static func swapSpotlightToOptionSpace() throws {
+        var hotKeys = try loadSymbolicHotKeysForMutation()
+        hotKeys[spotlightHotKeyID] = spotlightEntry(enabled: true, modifierRaw: optionModifierRaw)
+        try writeAndReload(symbolicHotKeys: hotKeys)
     }
 
     /// Disables Spotlight's `⌘ + Space` symbolic hotkey (`"64"`) and reloads symbolic hotkeys.
@@ -99,23 +118,26 @@ public enum SpotlightHotkeyHelper: Sendable {
     /// Call only in response to an explicit user action.
     public static func disableSpotlightCmdSpace() throws {
         var hotKeys = try loadSymbolicHotKeysForMutation()
-        hotKeys[spotlightHotKeyID] = defaultSpotlightEntry(enabled: false)
+        hotKeys[spotlightHotKeyID] = spotlightEntry(enabled: false, modifierRaw: commandModifierRaw)
         try writeAndReload(symbolicHotKeys: hotKeys)
     }
 
-    /// Re-enables Spotlight's `⌘ + Space` symbolic hotkey (`"64"`) and reloads symbolic hotkeys.
+    /// Explicitly restores Spotlight's symbolic hotkey (`"64"`) to `⌘ + Space` (`enabled = true`,
+    /// `parameters = (32, 49, 1048576)`) and reloads symbolic hotkeys.
     public static func restoreSpotlightCmdSpace() throws {
         var hotKeys = try loadSymbolicHotKeysForMutation()
-        if var existing = hotKeys[spotlightHotKeyID] as? [String: Any] {
-            existing["enabled"] = true
-            if existing["value"] == nil {
-                existing["value"] = defaultSpotlightValue()
-            }
-            hotKeys[spotlightHotKeyID] = existing
-        } else {
-            hotKeys[spotlightHotKeyID] = defaultSpotlightEntry(enabled: true)
-        }
+        hotKeys[spotlightHotKeyID] = spotlightEntry(enabled: true, modifierRaw: commandModifierRaw)
         try writeAndReload(symbolicHotKeys: hotKeys)
+    }
+
+    /// Rebinds Spotlight's symbolic hotkey (`"64"`) to `⌥ + Space` and reloads symbolic hotkeys
+    /// off the main actor.
+    ///
+    /// Call only in response to an explicit user action.
+    public static func swapSpotlightToOptionSpaceAsync() async throws {
+        try await Task.detached(priority: .userInitiated) {
+            try swapSpotlightToOptionSpace()
+        }.value
     }
 
     /// Disables Spotlight's `⌘ + Space` symbolic hotkey (`"64"`) and reloads symbolic hotkeys
@@ -128,8 +150,8 @@ public enum SpotlightHotkeyHelper: Sendable {
         }.value
     }
 
-    /// Re-enables Spotlight's `⌘ + Space` symbolic hotkey (`"64"`) and reloads symbolic hotkeys
-    /// off the main actor.
+    /// Explicitly restores Spotlight's symbolic hotkey (`"64"`) to `⌘ + Space` and reloads
+    /// symbolic hotkeys off the main actor.
     public static func restoreSpotlightCmdSpaceAsync() async throws {
         try await Task.detached(priority: .userInitiated) {
             try restoreSpotlightCmdSpace()
@@ -153,17 +175,17 @@ public enum SpotlightHotkeyHelper: Sendable {
             .appendingPathComponent("Library/Preferences/\(domain).plist")
     }
 
-    private static func defaultSpotlightValue() -> [String: Any] {
+    private static func spotlightValue(modifierRaw: Int) -> [String: Any] {
         [
-            "parameters": [spaceASCII, spaceKeyCode, commandModifierRaw],
+            "parameters": [spaceASCII, spaceKeyCode, modifierRaw],
             "type": standardType,
         ]
     }
 
-    private static func defaultSpotlightEntry(enabled: Bool) -> [String: Any] {
+    private static func spotlightEntry(enabled: Bool, modifierRaw: Int) -> [String: Any] {
         [
             "enabled": enabled,
-            "value": defaultSpotlightValue(),
+            "value": spotlightValue(modifierRaw: modifierRaw),
         ]
     }
 

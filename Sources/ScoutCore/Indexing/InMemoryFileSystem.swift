@@ -42,6 +42,7 @@ public final class InMemoryFileSystem: FileSystemCrawler, FileSystemWatcherFacto
     private static let maxEventHistory = 1_024
 
     private let config: SearchConfig
+    private let normalizedRootSet: Set<String>
     private let normalizedExcludedPrefixes: [(exact: String, withSlash: String)]
     private let lock = NSLock()
 
@@ -63,6 +64,11 @@ public final class InMemoryFileSystem: FileSystemCrawler, FileSystemWatcherFacto
         inaccessibleRoots: Set<String> = []
     ) {
         self.config = config
+        self.normalizedRootSet = Set(
+            config.roots
+                .map(APFSCrawler.normalizePath)
+                .filter { !$0.isEmpty }
+        )
         self.normalizedExcludedPrefixes = APFSCrawler.normalizeExcludedPrefixes(config.excludedPathPrefixes)
         self.inaccessibleRoots = Set(
             inaccessibleRoots
@@ -240,7 +246,7 @@ public final class InMemoryFileSystem: FileSystemCrawler, FileSystemWatcherFacto
             return nil
         }
 
-        if entry.kind == .folder && config.excludedDirectoryNames.contains(entry.name) {
+        if entry.kind == .folder && isSkippedDirectory(name: entry.name, path: normalized) {
             return nil
         }
 
@@ -584,7 +590,7 @@ public final class InMemoryFileSystem: FileSystemCrawler, FileSystemWatcherFacto
                     }
 
                 case .folder:
-                    guard !config.excludedDirectoryNames.contains(child.name) else { continue }
+                    guard !isSkippedDirectory(name: child.name, path: child.path) else { continue }
 
                     let ext = APFSCrawler.lowercaseExtension(of: child.name)
                     if ext == "app" {
@@ -622,6 +628,9 @@ public final class InMemoryFileSystem: FileSystemCrawler, FileSystemWatcherFacto
                             queue.append((path: child.path, depth: depth + 1))
                         }
                     }
+
+                case .systemSetting, .calculator:
+                    continue
                 }
             }
         }
@@ -680,6 +689,19 @@ public final class InMemoryFileSystem: FileSystemCrawler, FileSystemWatcherFacto
         }
     }
 
+    private func isSkippedDirectory(name: String, path: String) -> Bool {
+        if config.excludedDirectoryNames.contains(name) {
+            return true
+        }
+        if config.skipHiddenDirectories
+            && APFSCrawler.isHiddenDirectoryName(name)
+            && !normalizedRootSet.contains(path)
+        {
+            return true
+        }
+        return false
+    }
+
     private func makeItem(for entry: Entry) -> IndexedItem {
         switch entry.kind {
         case .application:
@@ -705,6 +727,14 @@ public final class InMemoryFileSystem: FileSystemCrawler, FileSystemWatcherFacto
                 path: entry.path,
                 name: entry.name,
                 kind: .file,
+                modifiedAt: entry.modifiedAt,
+                size: entry.size
+            )
+        case .systemSetting, .calculator:
+            return IndexedItem(
+                path: entry.path,
+                name: entry.name,
+                kind: entry.kind,
                 modifiedAt: entry.modifiedAt,
                 size: entry.size
             )

@@ -11,6 +11,13 @@ struct SettingsView: View {
         )
     }
 
+    private var rebindSpotlightBinding: Binding<Bool> {
+        Binding(
+            get: { settings.rebindSpotlightToOptionSpace },
+            set: { viewModel.setRebindSpotlightToOptionSpace($0) }
+        )
+    }
+
     private var optionSpaceBinding: Binding<Bool> {
         Binding(
             get: { settings.shouldBindOptionSpace },
@@ -25,37 +32,62 @@ struct SettingsView: View {
         )
     }
 
-    private var cmdSpaceStatusText: String {
-        viewModel.spotlightState == .availableForScout
-            ? "⌘ + Space: Scout"
-            : "⌘ + Space: Spotlight"
+    private var shortcutStatusText: String {
+        switch viewModel.spotlightState {
+        case .spotlightOnOptionSpace:
+            return "Scout: ⌘ + Space · Spotlight: ⌥ + Space"
+        case .spotlightOwnsCmdSpace:
+            return "Scout: ⌥ + Space · Spotlight: ⌘ + Space"
+        case .availableForScout:
+            if settings.replaceSpotlightCmdSpace {
+                return settings.enableOptionSpaceFallback
+                    ? "Scout: ⌘ + Space / ⌥ + Space · Spotlight: disabled"
+                    : "Scout: ⌘ + Space · Spotlight: disabled"
+            }
+            return "Scout: ⌥ + Space · Spotlight: disabled / custom"
+        }
     }
 
-    private var cmdSpaceStatusColor: Color {
-        viewModel.spotlightState == .availableForScout ? .green : .secondary
+    private var shortcutStatusColor: Color {
+        switch viewModel.spotlightState {
+        case .spotlightOnOptionSpace, .availableForScout:
+            return .green
+        case .spotlightOwnsCmdSpace:
+            return .secondary
+        }
     }
 
     var body: some View {
         Form {
             Section("Shortcuts") {
                 VStack(alignment: .leading, spacing: 3) {
-                    Toggle("Replace Spotlight on ⌘ + Space", isOn: replaceSpotlightBinding)
-                    Text("Takes over automatically on launch and restores Spotlight when turned off.")
+                    Toggle("Use ⌘ + Space for Scout", isOn: replaceSpotlightBinding)
+                    Text("Swaps ⌘ + Space with Spotlight cleanly and restores Spotlight when turned off.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                Toggle("Also bind ⌥ + Space", isOn: optionSpaceBinding)
-                    .disabled(!settings.replaceSpotlightCmdSpace)
+                if settings.replaceSpotlightCmdSpace {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Toggle("Move Spotlight to ⌥ + Space", isOn: rebindSpotlightBinding)
+                        Text("Keeps native Spotlight one chord away instead of disabling it.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
 
-                Toggle("Restore Spotlight when Scout quits", isOn: $settings.restoreSpotlightOnQuit)
+                Toggle("Also bind ⌥ + Space for Scout", isOn: optionSpaceBinding)
+                    .disabled(!settings.replaceSpotlightCmdSpace || settings.rebindSpotlightToOptionSpace)
+
+                Toggle("Restore Spotlight on ⌘ + Space when Scout quits", isOn: $settings.restoreSpotlightOnQuit)
 
                 HStack(spacing: 8) {
                     Circle()
-                        .fill(cmdSpaceStatusColor)
+                        .fill(shortcutStatusColor)
                         .frame(width: 7, height: 7)
-                    Text(cmdSpaceStatusText)
+                    Text(shortcutStatusText)
                         .font(.caption)
                         .foregroundStyle(.secondary)
 

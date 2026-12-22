@@ -39,7 +39,7 @@ struct SearchHUDView: View {
 
             SearchInputField(
                 text: $viewModel.query,
-                placeholder: "Search apps & files...  (app: · dir: · file:)",
+                placeholder: "Search apps, files, & settings…",
                 focusRequestToken: viewModel.focusRequestToken,
                 onRegisterField: onRegisterSearchField
             )
@@ -119,14 +119,14 @@ struct SearchHUDView: View {
                 Image(systemName: "command")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
-                Text("Press ⌥Space anytime, or click Use ⌘Space to replace Spotlight")
+                Text("⌥Space opens Scout · Swap ⌘Space to move Spotlight to ⌥Space")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
 
                 Spacer(minLength: 8)
 
-                Button("Use ⌘Space") {
+                Button("Swap ⌘Space") {
                     viewModel.takeOverCmdSpace()
                 }
                 .buttonStyle(.borderedProminent)
@@ -199,7 +199,7 @@ struct SearchHUDView: View {
                             match: entry.match,
                             index: entry.index,
                             isSelected: entry.index == viewModel.selectedIndex,
-                            icon: viewModel.iconCache.icon(forPath: entry.match.item.path)
+                            icon: viewModel.iconCache.icon(for: entry.match.item)
                         )
                         .id(entry.rowID)
                         .contentShape(Rectangle())
@@ -313,6 +313,15 @@ private struct SearchResultRow: View {
         return collapsed.isEmpty ? nil : collapsed
     }
 
+    private var subtitleText: String {
+        switch match.item.kind {
+        case .systemSetting, .calculator:
+            return match.item.parentName
+        case .application, .folder, .file:
+            return Self.abbreviatedParentPath(for: match.item.path)
+        }
+    }
+
     var body: some View {
         HStack(spacing: 11) {
             Image(nsImage: icon)
@@ -326,11 +335,15 @@ private struct SearchResultRow: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                Text(Self.abbreviatedParentPath(for: match.item.path))
+                Text(subtitleText)
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .truncationMode(.middle)
+                    .truncationMode(
+                        match.item.kind == .systemSetting || match.item.kind == .calculator
+                            ? .tail
+                            : .middle
+                    )
 
                 if let snippet = normalizedSnippet {
                     Text(snippet)
@@ -382,6 +395,10 @@ private struct SearchResultRow: View {
             return "semantic"
         case .fileContent:
             return "content"
+        case .systemSetting:
+            return "setting"
+        case .calculator:
+            return "calc"
         case .application, .filename:
             return nil
         }

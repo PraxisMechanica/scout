@@ -22,7 +22,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let createdEngine: SearchEngine
         do {
-            createdEngine = try SearchEngine(config: .default())
+            createdEngine = try SearchEngine(
+                config: .default(),
+                extraSources: [SystemSettingsSearchSource(), CalculatorSearchSource()]
+            )
         } catch {
             fputs("Scout failed to initialize SearchEngine: \(error)\n", stderr)
             NSApp.terminate(nil)
@@ -159,7 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 rootView: SettingsView(viewModel: viewModel, settings: settings)
             )
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 380, height: 260),
+                contentRect: NSRect(x: 0, y: 0, width: 410, height: 340),
                 styleMask: [.titled, .closable],
                 backing: .buffered,
                 defer: false
@@ -167,7 +170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             window.title = "Scout Settings"
             window.isReleasedWhenClosed = false
             window.contentViewController = hostingController
-            window.setContentSize(NSSize(width: 380, height: 260))
+            window.setContentSize(NSSize(width: 410, height: 340))
             window.center()
             settingsWindow = window
         }
@@ -260,12 +263,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             viewModel.spotlightState = spotlightState
         }
 
+        let scoutOwnsCmdSpace = spotlightState == .spotlightOnOptionSpace
+            || (spotlightState == .availableForScout && (settings?.replaceSpotlightCmdSpace ?? false))
         let openItem = NSMenuItem(
-            title: "Open Scout",
+            title: scoutOwnsCmdSpace ? "Open Scout (⌘Space)" : "Open Scout (⌥Space)",
             action: #selector(openScoutFromMenu),
             keyEquivalent: " "
         )
-        openItem.keyEquivalentModifierMask = spotlightState == .availableForScout ? .command : .option
+        openItem.keyEquivalentModifierMask = scoutOwnsCmdSpace ? .command : .option
         openItem.target = self
         menu.addItem(openItem)
 
@@ -290,7 +295,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
 
         let replaceSpotlightItem = NSMenuItem(
-            title: "Replace Spotlight on ⌘ + Space",
+            title: "Use ⌘ + Space (Spotlight → ⌥ + Space)",
             action: #selector(toggleReplaceSpotlightFromMenu),
             keyEquivalent: ""
         )

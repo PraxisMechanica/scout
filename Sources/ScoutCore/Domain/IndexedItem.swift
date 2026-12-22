@@ -4,6 +4,8 @@ public enum ItemKind: Int, Codable, Sendable, Hashable {
     case application = 0
     case folder = 1
     case file = 2
+    case systemSetting = 3
+    case calculator = 4
 }
 
 public struct IndexedItem: Sendable, Hashable, Identifiable {

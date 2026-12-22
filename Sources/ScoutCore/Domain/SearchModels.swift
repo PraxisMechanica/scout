@@ -5,6 +5,8 @@ public enum MatchSource: String, Sendable, Hashable {
     case filename
     case semanticFilename
     case fileContent
+    case systemSetting
+    case calculator
 }
 
 /// Character offsets in `item.name`, half-open `[lowerBound, upperBound)`.
@@ -28,6 +30,8 @@ public struct SearchMatch: Sendable, Identifiable, Hashable {
     public let matchedRanges: [MatchedRange]
     public let snippet: String?
     public let matchSource: MatchSource
+    public let actionURL: String?
+    public let copyValue: String?
 
     public init(
         id: String,
@@ -38,7 +42,9 @@ public struct SearchMatch: Sendable, Identifiable, Hashable {
         frecencyScore: Double = 0,
         matchedRanges: [MatchedRange] = [],
         snippet: String? = nil,
-        matchSource: MatchSource
+        matchSource: MatchSource,
+        actionURL: String? = nil,
+        copyValue: String? = nil
     ) {
         self.id = id
         self.item = item
@@ -49,6 +55,8 @@ public struct SearchMatch: Sendable, Identifiable, Hashable {
         self.matchedRanges = matchedRanges
         self.snippet = snippet
         self.matchSource = matchSource
+        self.actionURL = actionURL
+        self.copyValue = copyValue
     }
 }
 
@@ -110,6 +118,10 @@ public struct ParsedQuery: Sendable, Hashable {
             ("dir:", .folder),
             ("folder:", .folder),
             ("file:", .file),
+            ("setting:", .systemSetting),
+            ("settings:", .systemSetting),
+            ("pref:", .systemSetting),
+            ("calc:", .calculator),
         ]
 
         for (prefix, kind) in prefixes {

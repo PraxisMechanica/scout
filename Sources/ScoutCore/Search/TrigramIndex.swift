@@ -24,6 +24,8 @@ public final class TrigramIndex: @unchecked Sendable {
     private static let appKind: UInt8 = 0
     private static let folderKind: UInt8 = 1
     private static let fileKind: UInt8 = 2
+    private static let systemSettingKind: UInt8 = 3
+    private static let calculatorKind: UInt8 = 4
     private static let deletedKind: UInt8 = 255
 
     private struct RankedSlot {
@@ -517,6 +519,10 @@ public final class TrigramIndex: @unchecked Sendable {
             return Self.folderKind
         case .file:
             return Self.fileKind
+        case .systemSetting:
+            return Self.systemSettingKind
+        case .calculator:
+            return Self.calculatorKind
         }
     }
 
