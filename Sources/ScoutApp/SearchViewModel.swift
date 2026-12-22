@@ -15,6 +15,7 @@ enum SearchHUDLayout {
     static let listVerticalPadding: CGFloat = 6
     static let maxListHeight: CGFloat = 392
     static let emptyStateHeight: CGFloat = 72
+    static let externalLauncherCardHeight: CGFloat = 88
     static let footerHeight: CGFloat = 28
 
     static func hasVisibleSnippet(_ match: SearchMatch) -> Bool {
@@ -47,6 +48,9 @@ final class SearchViewModel: ObservableObject {
     @Published var totalIndexed: Int = 0
     @Published var vectorIndexed: Int = 0
     @Published var indexStatus: IndexStatus = .idle(totalItems: 0, vectorItems: 0)
+    @Published var activeTab: SearchTab = .scout
+    @Published private(set) var availableTabs: [SearchTab] = [.scout, .spotlight]
+    @Published private(set) var isSearchingSpotlight: Bool = false
     @Published var spotlightState: SpotlightShortcutState = .spotlightOwnsCmdSpace
     @Published var inaccessibleRoots: [String] = []
     @Published var dismissedSpotlightBanner: Bool = false
@@ -59,6 +63,7 @@ final class SearchViewModel: ObservableObject {
     let engine: SearchEngine
     let settings: ScoutSettings
     let iconCache: IconCache
+    private let spotlightSource: SpotlightSearchSource
 
     var isBundledApp: Bool {
         Bundle.main.bundleURL.pathExtension == "app"
@@ -92,17 +97,24 @@ final class SearchViewModel: ObservableObject {
         }
     }
 
-    init(engine: SearchEngine, settings: ScoutSettings? = nil, iconCache: IconCache? = nil) {
+    init(
+        engine: SearchEngine,
+        settings: ScoutSettings? = nil,
+        iconCache: IconCache? = nil,
+        spotlightSource: SpotlightSearchSource = SpotlightSearchSource()
+    ) {
         self.engine = engine
         self.settings = settings ?? ScoutSettings()
         self.iconCache = iconCache ?? IconCache()
+        self.spotlightSource = spotlightSource
+        self.availableTabs = ExternalLauncherHelper.availableTabs()
         self.spotlightState = SpotlightHotkeyHelper.currentState()
         self.launchAtLoginEnabled = Bundle.main.bundleURL.pathExtension == "app"
             && SMAppService.mainApp.status == .enabled
     }
 
     var selectedURL: URL? {
-        guard matches.indices.contains(selectedIndex) else {
+        guard !activeTab.isExternal, matches.indices.contains(selectedIndex) else {
             return nil
         }
         return URL(fileURLWithPath: matches[selectedIndex].item.path)
@@ -126,20 +138,35 @@ final class SearchViewModel: ObservableObject {
             height += SearchHUDLayout.hairlineHeight + SearchHUDLayout.bannerHeight
         }
 
-        if !matches.isEmpty {
-            let rowsHeight = matches.reduce(CGFloat(0)) { partial, match in
-                partial + SearchHUDLayout.rowHeight(for: match)
+        switch activeTab {
+        case .external:
+            height += SearchHUDLayout.hairlineHeight + SearchHUDLayout.externalLauncherCardHeight
+        case .spotlight:
+            if !matches.isEmpty {
+                height += SearchHUDLayout.hairlineHeight + resultsListHeight
+            } else {
+                height += SearchHUDLayout.hairlineHeight + SearchHUDLayout.emptyStateHeight
             }
-            let gaps = CGFloat(max(0, matches.count - 1))
-            let rawListHeight = rowsHeight
-                + gaps * SearchHUDLayout.rowSpacing
-                + SearchHUDLayout.listVerticalPadding * 2
-            height += SearchHUDLayout.hairlineHeight + min(rawListHeight, SearchHUDLayout.maxListHeight)
-        } else if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            height += SearchHUDLayout.hairlineHeight + SearchHUDLayout.emptyStateHeight
+        case .scout:
+            if !matches.isEmpty {
+                height += SearchHUDLayout.hairlineHeight + resultsListHeight
+            } else if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                height += SearchHUDLayout.hairlineHeight + SearchHUDLayout.emptyStateHeight
+            }
         }
 
         return height
+    }
+
+    private var resultsListHeight: CGFloat {
+        let rowsHeight = matches.reduce(CGFloat(0)) { partial, match in
+            partial + SearchHUDLayout.rowHeight(for: match)
+        }
+        let gaps = CGFloat(max(0, matches.count - 1))
+        let rawListHeight = rowsHeight
+            + gaps * SearchHUDLayout.rowSpacing
+            + SearchHUDLayout.listVerticalPadding * 2
+        return min(rawListHeight, SearchHUDLayout.maxListHeight)
     }
 
     func start() {
@@ -177,11 +204,55 @@ final class SearchViewModel: ObservableObject {
 
     func prepareForShow() {
         spotlightState = SpotlightHotkeyHelper.currentState()
+        availableTabs = ExternalLauncherHelper.availableTabs()
         focusRequestToken &+= 1
-        if matches.isEmpty {
+        let wasOnOtherTab = activeTab != .scout
+        if wasOnOtherTab {
+            searchTask?.cancel()
+            searchTask = nil
+            activeTab = .scout
+            isSearchingSpotlight = false
+            selectedIndex = 0
+            matches = []
+            onSelectionChanged?(nil)
+            scheduleSearch(for: query)
+        } else if matches.isEmpty {
             scheduleSearch(for: query)
         }
         notifyDesiredHeight()
+    }
+
+    func selectTab(_ tab: SearchTab) {
+        guard availableTabs.contains(tab) else { return }
+        guard activeTab != tab else {
+            onFocusSearchField?(false)
+            return
+        }
+
+        searchTask?.cancel()
+        searchTask = nil
+        activeTab = tab
+        selectedIndex = 0
+        isSearchingSpotlight = false
+        matches = []
+        onSelectionChanged?(nil)
+
+        switch tab {
+        case .external:
+            notifyDesiredHeight()
+        case .scout, .spotlight:
+            scheduleSearch(for: query)
+        }
+
+        onFocusSearchField?(false)
+    }
+
+    func cycleTab(reverse: Bool = false) {
+        guard availableTabs.count > 1 else { return }
+        let currentIndex = availableTabs.firstIndex(of: activeTab) ?? 0
+        let count = availableTabs.count
+        let nextIndex = reverse ? (currentIndex - 1 + count) % count : (currentIndex + 1) % count
+        selectTab(availableTabs[nextIndex])
     }
 
     func clearQuery() {
@@ -204,10 +275,29 @@ final class SearchViewModel: ObservableObject {
     }
 
     func openMatch(at index: Int? = nil) {
+        if case let .external(launcher) = activeTab {
+            launchExternalLauncher(launcher)
+            return
+        }
         guard let target = resolveIndex(index) else { return }
         let item = matches[target].item
         engine.recordSelection(query: query, item: item)
         NSWorkspace.shared.open(URL(fileURLWithPath: item.path))
+        onHidePanel?()
+    }
+
+    func launchExternalLauncher(_ launcher: ExternalLauncher) {
+        ExternalLauncherHelper.openLauncher(
+            launcher,
+            copyingQuery: query.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        onHidePanel?()
+    }
+
+    func openInFinderSpotlight() {
+        ExternalLauncherHelper.openFinderSpotlight(
+            query: query.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
         onHidePanel?()
     }
 
@@ -397,22 +487,90 @@ final class SearchViewModel: ObservableObject {
 
     private func scheduleSearch(for rawQuery: String) {
         searchTask?.cancel()
-        let engine = self.engine
-        searchTask = Task { @MainActor [weak self] in
-            let response = await engine.search(rawQuery, limit: 25)
-            guard !Task.isCancelled, let self, self.query == rawQuery else {
+        searchTask = nil
+
+        switch activeTab {
+        case .external:
+            isSearchingSpotlight = false
+            matches = []
+            selectedIndex = 0
+            onSelectionChanged?(nil)
+            notifyDesiredHeight()
+
+        case .spotlight:
+            let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                isSearchingSpotlight = false
+                matches = []
+                selectedIndex = 0
+                elapsedMilliseconds = 0
+                onSelectionChanged?(nil)
+                notifyDesiredHeight()
                 return
             }
-            self.matches = response.matches
-            self.selectedIndex = 0
-            self.elapsedMilliseconds = response.elapsedMilliseconds
-            self.totalIndexed = response.totalIndexed
-            self.vectorIndexed = response.vectorIndexed
-            if !response.matches.isEmpty {
-                self.hasSeededInitialResults = true
+
+            isSearchingSpotlight = true
+            matches = []
+            selectedIndex = 0
+            onSelectionChanged?(nil)
+            notifyDesiredHeight()
+
+            let spotlightSource = self.spotlightSource
+            searchTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled,
+                      let self,
+                      self.activeTab == .spotlight,
+                      self.query == rawQuery
+                else {
+                    return
+                }
+
+                let clock = ContinuousClock()
+                let start = clock.now
+                let results = await spotlightSource.search(query: ParsedQuery(rawQuery), limit: 25)
+                let duration = start.duration(to: clock.now)
+                let elapsedMs = Double(duration.components.seconds) * 1_000.0
+                    + Double(duration.components.attoseconds) / 1_000_000_000_000_000.0
+
+                guard !Task.isCancelled,
+                      self.activeTab == .spotlight,
+                      self.query == rawQuery
+                else {
+                    return
+                }
+
+                self.matches = results
+                self.selectedIndex = 0
+                self.elapsedMilliseconds = elapsedMs
+                self.isSearchingSpotlight = false
+                self.onSelectionChanged?(self.selectedURL)
+                self.notifyDesiredHeight()
             }
-            self.onSelectionChanged?(self.selectedURL)
-            self.notifyDesiredHeight()
+
+        case .scout:
+            isSearchingSpotlight = false
+            let engine = self.engine
+            searchTask = Task { @MainActor [weak self] in
+                let response = await engine.search(rawQuery, limit: 25)
+                guard !Task.isCancelled,
+                      let self,
+                      self.activeTab == .scout,
+                      self.query == rawQuery
+                else {
+                    return
+                }
+                self.matches = response.matches
+                self.selectedIndex = 0
+                self.elapsedMilliseconds = response.elapsedMilliseconds
+                self.totalIndexed = response.totalIndexed
+                self.vectorIndexed = response.vectorIndexed
+                if !response.matches.isEmpty {
+                    self.hasSeededInitialResults = true
+                }
+                self.onSelectionChanged?(self.selectedURL)
+                self.notifyDesiredHeight()
+            }
         }
     }
 
@@ -445,7 +603,7 @@ final class SearchViewModel: ObservableObject {
             break
         }
 
-        if !hasSeededInitialResults && indexedNow > 0 && matches.isEmpty && query.isEmpty {
+        if activeTab == .scout && !hasSeededInitialResults && indexedNow > 0 && matches.isEmpty && query.isEmpty {
             hasSeededInitialResults = true
             scheduleSearch(for: "")
         }

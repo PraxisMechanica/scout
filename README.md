@@ -36,6 +36,18 @@ Choose [macOS Spotlight](https://support.apple.com/guide/mac-help/find-what-you-
 
 Scout combines a trigram inverted index, fuzzy acronym matching, typo tolerance, offline semantic vectors, prefix filters, and keyboard navigation. The opening recording demonstrates acronym matching (`txrt` locating `Tax_Return_2025.pdf`) and typo tolerance (`fierfox` locating `Firefox.app`).
 
+Scout skips hidden dot-directories (such as `.cache` or `.hermes-download-dev`) by default while keeping regular top-level dotfiles (such as `.zshrc`) in the index. Path fallback matching enforces word boundaries so mid-word parent directory substrings do not produce false matches.
+
+### In-HUD Search Tabs (`Tab` / `⇧Tab`)
+
+Press `Tab` or `⇧Tab` inside the Scout heads-up display (HUD) to switch between search providers with zero Accessibility permissions:
+
+- **`Scout`** queries Scout's local SQLite index for applications, folders, and files.
+- **`Spotlight`** runs a live `NSMetadataQuery` against macOS's `mds` metadata index to find file contents, Mail messages, and system metadata inside Scout.
+- **Installed macOS launchers** appear automatically after `Spotlight` for every detected Spotlight replacement (`Raycast`, `Alfred`, `LaunchBar`, `Monarch`, `Quicksilver`, and `Sol`). Absent launchers stay hidden. Selecting a launcher tab and pressing `↩` copies the current query to the clipboard for `⌘V`, hides Scout, and opens the launcher.
+
+Press `⌘⇧F` at any time to open the current query in Finder Spotlight through `NSWorkspace.showSearchResults`.
+
 ### Offline Semantic Vector Search
 
 Scout pairs Apple's built-in `NaturalLanguage` English word embeddings (300 dimensions) with a 64-dimension signed character n-gram projection, padded with 4 zero floats to 368 dimensions for Single Instruction, Multiple Data (SIMD) alignment. It persists `Float16` vectors in SQLite, executes full-corpus cosine similarity through `Accelerate` (`cblas_sgemv`), and combines similarity scores with local frecency (frequency weighted by recency). In the recording below, querying `"finances"` locates `Q4_Budget_2025.xlsx` and related financial documents from local embeddings in the sample index.
@@ -60,9 +72,11 @@ Use these keyboard shortcuts while Scout is active:
 | --- | --- |
 | `⌘Space` | Toggle Scout when reclaimed from Spotlight |
 | `⌥Space` | Toggle Scout using the fallback hotkey |
+| `Tab` / `⇧Tab` | Switch search tabs (`Scout`, `Spotlight`, and installed launchers) |
 | `↑` / `↓` or `⌃N` / `⌃P` | Move selection |
-| `↩` | Open selected item |
+| `↩` | Open selected item or launch the active external launcher tab |
 | `⌘↩` | Reveal selected item in Finder |
+| `⌘⇧F` | Open current query in Finder Spotlight |
 | `⌥↩` | Copy full path |
 | `⌘Y` | Toggle QuickLook preview |
 | `⌘1`–`⌘9` | Open result at position 1–9 |
@@ -117,7 +131,7 @@ A Homebrew Cask template for release taps is available at [`packaging/homebrew/s
 
 ### Replace Spotlight on `⌘ + Space`
 
-Scout leaves macOS Spotlight intact on first launch, opens the search head-up display (HUD) automatically once, and binds `⌥ + Space` immediately:
+Scout leaves macOS Spotlight intact on first launch, opens the search HUD automatically once, and binds `⌥ + Space` immediately:
 
 - Click **Use `⌘Space`** in the HUD banner, or toggle **Replace Spotlight on `⌘ + Space`** in the menu bar item or `⌘,` **Settings**, to reclaim symbolic hotkey `64` from Spotlight.
 - **Restore Spotlight when Scout quits** is enabled by default, so quitting Scout restores Spotlight's `⌘ + Space` binding automatically unless you disable that option.

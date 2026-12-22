@@ -15,12 +15,25 @@ struct SearchHUDView: View {
                 bannerView(banner)
             }
 
-            if !viewModel.matches.isEmpty {
+            switch viewModel.activeTab {
+            case let .external(launcher):
                 hairline
-                resultsList
-            } else if !viewModel.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                externalLauncherCard(launcher)
+            case .spotlight:
                 hairline
-                emptyState
+                if !viewModel.matches.isEmpty {
+                    resultsList
+                } else {
+                    spotlightStatusView
+                }
+            case .scout:
+                if !viewModel.matches.isEmpty {
+                    hairline
+                    resultsList
+                } else if !trimmedQuery.isEmpty {
+                    hairline
+                    emptyState
+                }
             }
 
             hairline
@@ -29,23 +42,36 @@ struct SearchHUDView: View {
         .frame(width: SearchHUDLayout.panelWidth)
     }
 
+    private var trimmedQuery: String {
+        viewModel.query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var searchPlaceholder: String {
+        switch viewModel.activeTab {
+        case .scout:
+            return "Search apps & files…"
+        case .spotlight:
+            return "Search macOS Spotlight…"
+        case let .external(launcher):
+            return "Type query for \(launcher.displayName)…"
+        }
+    }
+
     // MARK: - Search Bar
 
     private var searchBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 18, weight: .regular))
                 .foregroundStyle(.secondary)
 
             SearchInputField(
                 text: $viewModel.query,
-                placeholder: "Search apps & files...  (app: · dir: · file:)",
+                placeholder: searchPlaceholder,
                 focusRequestToken: viewModel.focusRequestToken,
                 onRegisterField: onRegisterSearchField
             )
             .frame(maxWidth: .infinity)
-
-            statusPill
 
             if !viewModel.query.isEmpty {
                 Button {
@@ -58,9 +84,55 @@ struct SearchHUDView: View {
                 .buttonStyle(.plain)
                 .help("Clear search")
             }
+
+            if viewModel.activeTab == .scout {
+                statusPill
+            }
+
+            tabStrip
         }
         .padding(.horizontal, 18)
         .frame(height: SearchHUDLayout.searchBarHeight)
+    }
+
+    @ViewBuilder
+    private var tabStrip: some View {
+        let strip = HStack(spacing: 2) {
+            ForEach(viewModel.availableTabs) { tab in
+                let isActive = viewModel.activeTab == tab
+                let label = tab.isExternal ? "\(tab.displayName) ↗" : tab.displayName
+                Button {
+                    viewModel.selectTab(tab)
+                } label: {
+                    Text(label)
+                        .font(.system(size: 11, weight: isActive ? .semibold : .medium))
+                        .foregroundStyle(isActive ? Color.primary : Color.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(isActive ? Color.primary.opacity(0.14) : Color.clear)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.06))
+        )
+
+        if viewModel.availableTabs.count > 3 {
+            ScrollView(.horizontal, showsIndicators: false) {
+                strip
+            }
+            .frame(maxWidth: 280)
+        } else {
+            strip
+        }
     }
 
     @ViewBuilder
@@ -233,6 +305,85 @@ struct SearchHUDView: View {
             .frame(height: SearchHUDLayout.emptyStateHeight)
     }
 
+    @ViewBuilder
+    private var spotlightStatusView: some View {
+        HStack(spacing: 8) {
+            if viewModel.isSearchingSpotlight {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Searching macOS Spotlight…")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            } else if trimmedQuery.isEmpty {
+                Text("Type to search macOS Spotlight index (files, contents, Mail)")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("No Spotlight matches — press ⌘⇧F to search in Finder")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: SearchHUDLayout.emptyStateHeight)
+    }
+
+    private func externalLauncherCard(_ launcher: ExternalLauncher) -> some View {
+        let queryText = trimmedQuery
+        let title = queryText.isEmpty
+            ? "Open \(launcher.displayName)"
+            : "Open \(launcher.displayName) with \"\(queryText)\""
+        let subtitle = queryText.isEmpty
+            ? "Hides Scout and opens \(launcher.displayName)."
+            : "Hides Scout, opens \(launcher.displayName), and copies your query for instant ⌘V."
+
+        return HStack(spacing: 14) {
+            if let appURL = ExternalLauncherHelper.installedURL(for: launcher) {
+                Image(nsImage: viewModel.iconCache.icon(forPath: appURL.path))
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 40, height: 40)
+            } else {
+                Image(systemName: "arrow.up.forward.app")
+                    .font(.system(size: 28, weight: .regular))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 40, height: 40)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Text(subtitle)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 10)
+
+            Button {
+                viewModel.launchExternalLauncher(launcher)
+            } label: {
+                Text("↩ Open \(launcher.displayName)")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Color.accentColor))
+            }
+            .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.horizontal, 18)
+        .frame(maxWidth: .infinity)
+        .frame(height: SearchHUDLayout.externalLauncherCardHeight)
+    }
+
     // MARK: - Footer
 
     private var footerBar: some View {
@@ -243,7 +394,7 @@ struct SearchHUDView: View {
                     .foregroundStyle(Color.accentColor)
                     .lineLimit(1)
             } else {
-                Text("↩ Open  ·  ⌘↩ Finder  ·  ⌥↩ Copy  ·  ⌘Y QuickLook")
+                Text(footerLeftText)
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
@@ -260,8 +411,32 @@ struct SearchHUDView: View {
         .frame(height: SearchHUDLayout.footerHeight)
     }
 
+    private var footerLeftText: String {
+        if case let .external(launcher) = viewModel.activeTab {
+            return "Tab Switch  ·  ↩ Open \(launcher.displayName)  ·  Esc Hide"
+        }
+        return "Tab Switch  ·  ↩ Open  ·  ⌘↩ Finder  ·  ⌘⇧F Spotlight  ·  ⌘Y QuickLook"
+    }
+
     private var footerRightText: String {
-        if !viewModel.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if case let .external(launcher) = viewModel.activeTab {
+            return "\(launcher.displayName) ↗"
+        }
+
+        if viewModel.activeTab == .spotlight {
+            if viewModel.isSearchingSpotlight {
+                return "Searching · mds"
+            }
+            if !trimmedQuery.isEmpty {
+                let formattedMs = String(format: "%.1f ms", viewModel.elapsedMilliseconds)
+                let count = viewModel.matches.count
+                let hitLabel = count == 1 ? "1 hit" : "\(count) hits"
+                return "\(hitLabel) · \(formattedMs) · mds"
+            }
+            return "mds"
+        }
+
+        if !trimmedQuery.isEmpty {
             let formattedMs = String(format: "%.1f ms", viewModel.elapsedMilliseconds)
             let count = viewModel.matches.count
             let hitLabel = count == 1 ? "1 hit" : "\(count) hits"
@@ -455,13 +630,8 @@ private struct SearchInputField: NSViewRepresentable {
         field.focusRingType = .none
         field.font = .systemFont(ofSize: 20, weight: .regular)
         field.textColor = .labelColor
-        field.placeholderAttributedString = NSAttributedString(
-            string: placeholder,
-            attributes: [
-                .font: NSFont.systemFont(ofSize: 18, weight: .regular),
-                .foregroundColor: NSColor.placeholderTextColor,
-            ]
-        )
+        field.placeholderAttributedString = Self.makePlaceholder(placeholder)
+        context.coordinator.lastPlaceholder = placeholder
         field.usesSingleLineMode = true
         field.maximumNumberOfLines = 1
         field.lineBreakMode = .byTruncatingHead
@@ -479,6 +649,11 @@ private struct SearchInputField: NSViewRepresentable {
     func updateNSView(_ textField: NSTextField, context: Context) {
         context.coordinator.parent = self
         onRegisterField?(textField)
+
+        if context.coordinator.lastPlaceholder != placeholder {
+            context.coordinator.lastPlaceholder = placeholder
+            textField.placeholderAttributedString = Self.makePlaceholder(placeholder)
+        }
 
         if textField.stringValue != text {
             textField.stringValue = text
@@ -498,10 +673,21 @@ private struct SearchInputField: NSViewRepresentable {
         }
     }
 
+    private static func makePlaceholder(_ placeholder: String) -> NSAttributedString {
+        NSAttributedString(
+            string: placeholder,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 16.5, weight: .regular),
+                .foregroundColor: NSColor.placeholderTextColor,
+            ]
+        )
+    }
+
     @MainActor
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: SearchInputField
         var lastFocusToken: Int = -1
+        var lastPlaceholder: String?
 
         init(_ parent: SearchInputField) {
             self.parent = parent
