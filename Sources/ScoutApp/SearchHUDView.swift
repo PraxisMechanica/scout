@@ -15,12 +15,26 @@ struct SearchHUDView: View {
                 bannerView(banner)
             }
 
-            if !viewModel.matches.isEmpty {
+            switch viewModel.activeTab {
+            case .raycast:
                 hairline
-                resultsList
-            } else if !viewModel.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                hairline
-                emptyState
+                raycastHandoffCard
+            case .spotlight:
+                if !viewModel.matches.isEmpty {
+                    hairline
+                    resultsList
+                } else {
+                    hairline
+                    spotlightEmptyState
+                }
+            case .scout:
+                if !viewModel.matches.isEmpty {
+                    hairline
+                    resultsList
+                } else if !viewModel.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    hairline
+                    emptyState
+                }
             }
 
             hairline
@@ -32,20 +46,24 @@ struct SearchHUDView: View {
     // MARK: - Search Bar
 
     private var searchBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 18, weight: .regular))
                 .foregroundStyle(.secondary)
 
             SearchInputField(
                 text: $viewModel.query,
-                placeholder: "Search apps, files, & settings…",
+                placeholder: searchPlaceholder,
                 focusRequestToken: viewModel.focusRequestToken,
                 onRegisterField: onRegisterSearchField
             )
             .frame(maxWidth: .infinity)
 
-            statusPill
+            searchTabStrip
+
+            if viewModel.activeTab == .scout {
+                statusPill
+            }
 
             if !viewModel.query.isEmpty {
                 Button {
@@ -61,6 +79,50 @@ struct SearchHUDView: View {
         }
         .padding(.horizontal, 18)
         .frame(height: SearchHUDLayout.searchBarHeight)
+    }
+
+    private var searchPlaceholder: String {
+        switch viewModel.activeTab {
+        case .scout:
+            return "Search apps, files, & settings…"
+        case .spotlight:
+            return "Search Spotlight…"
+        case .raycast:
+            return "Type a query for Raycast…"
+        }
+    }
+
+    private var searchTabStrip: some View {
+        HStack(spacing: 2) {
+            ForEach(viewModel.availableTabs, id: \.self) { tab in
+                let isActive = viewModel.activeTab == tab
+                Button {
+                    viewModel.selectTab(tab)
+                } label: {
+                    Text(tab == .raycast ? "Raycast ↗" : tab.displayName)
+                        .font(.system(size: 11, weight: isActive ? .semibold : .medium))
+                        .foregroundStyle(isActive ? Color.primary : Color.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule()
+                                .fill(isActive ? Color.accentColor.opacity(0.22) : Color.clear)
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(
+                                    isActive ? Color.accentColor.opacity(0.32) : Color.clear,
+                                    lineWidth: 0.5
+                                )
+                        )
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .accessibilityLabel(tab == .raycast ? "Raycast" : tab.displayName)
+            }
+        }
+        .padding(2)
+        .background(Capsule().fill(Color.primary.opacity(0.06)))
     }
 
     @ViewBuilder
@@ -233,6 +295,79 @@ struct SearchHUDView: View {
             .frame(height: SearchHUDLayout.emptyStateHeight)
     }
 
+    @ViewBuilder
+    private var spotlightEmptyState: some View {
+        let trimmed = viewModel.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        Group {
+            if viewModel.isSearchingSpotlight && viewModel.matches.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Searching Spotlight…")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                }
+            } else if trimmed.isEmpty {
+                Text("Type to search macOS Spotlight index (files, contents, Mail)")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("No Spotlight matches — press ⌘⇧F to search in Finder")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: SearchHUDLayout.emptyStateHeight)
+    }
+
+    private var raycastHandoffCard: some View {
+        let trimmed = viewModel.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = trimmed.isEmpty ? "Open Raycast" : "Open Raycast with \"\(trimmed)\""
+        let subtitle = trimmed.isEmpty
+            ? "Hides Scout and opens Raycast."
+            : "Hides Scout, opens Raycast, and copies your query for instant ⌘V."
+
+        return HStack(spacing: 14) {
+            Image(systemName: "arrow.up.forward.app.fill")
+                .font(.system(size: 24))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 34, height: 34)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Text(subtitle)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            Spacer(minLength: 10)
+
+            Button {
+                viewModel.launchRaycastWithCurrentQuery()
+            } label: {
+                Text("↩ Open Raycast")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Color.accentColor))
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+        }
+        .padding(.horizontal, 18)
+        .frame(maxWidth: .infinity)
+        .frame(height: SearchHUDLayout.raycastCardHeight)
+    }
+
     // MARK: - Footer
 
     private var footerBar: some View {
@@ -243,7 +378,7 @@ struct SearchHUDView: View {
                     .foregroundStyle(Color.accentColor)
                     .lineLimit(1)
             } else {
-                Text("↩ Open  ·  ⌘↩ Finder  ·  ⌥↩ Copy  ·  ⌘Y QuickLook")
+                Text(footerLeftText)
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
@@ -260,23 +395,50 @@ struct SearchHUDView: View {
         .frame(height: SearchHUDLayout.footerHeight)
     }
 
-    private var footerRightText: String {
-        if !viewModel.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let formattedMs = String(format: "%.1f ms", viewModel.elapsedMilliseconds)
-            let count = viewModel.matches.count
-            let hitLabel = count == 1 ? "1 hit" : "\(count) hits"
-            return "\(hitLabel) · \(formattedMs)"
+    private var footerLeftText: String {
+        if viewModel.activeTab == .raycast {
+            return "Tab Switch  ·  ↩ Open Raycast  ·  Esc Hide"
         }
+        return "Tab Switch  ·  ↩ Open  ·  ⌘↩ Finder  ·  ⌘⇧F Spotlight  ·  ⌘Y QuickLook"
+    }
 
-        switch viewModel.indexStatus {
-        case let .crawling(discovered):
-            return "Indexing \(SearchViewModel.compactCount(discovered))…"
-        case let .embedding(completed, total):
-            return "Embedding \(completed)/\(total)"
-        case .failed:
-            return "Index error"
-        case let .watching(totalItems, _, _), let .idle(totalItems, _):
-            return totalItems > 0 ? "Indexed \(SearchViewModel.compactCount(totalItems))" : "Ready"
+    private var footerRightText: String {
+        let trimmed = viewModel.query.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch viewModel.activeTab {
+        case .raycast:
+            return "Raycast ↗"
+
+        case .spotlight:
+            if !trimmed.isEmpty {
+                if viewModel.isSearchingSpotlight && viewModel.matches.isEmpty {
+                    return "Searching… · mds"
+                }
+                let formattedMs = String(format: "%.1f ms", viewModel.elapsedMilliseconds)
+                let count = viewModel.matches.count
+                let hitLabel = count == 1 ? "1 hit" : "\(count) hits"
+                return "\(hitLabel) · \(formattedMs) · mds"
+            }
+            return "Spotlight · mds"
+
+        case .scout:
+            if !trimmed.isEmpty {
+                let formattedMs = String(format: "%.1f ms", viewModel.elapsedMilliseconds)
+                let count = viewModel.matches.count
+                let hitLabel = count == 1 ? "1 hit" : "\(count) hits"
+                return "\(hitLabel) · \(formattedMs)"
+            }
+
+            switch viewModel.indexStatus {
+            case let .crawling(discovered):
+                return "Indexing \(SearchViewModel.compactCount(discovered))…"
+            case let .embedding(completed, total):
+                return "Embedding \(completed)/\(total)"
+            case .failed:
+                return "Index error"
+            case let .watching(totalItems, _, _), let .idle(totalItems, _):
+                return totalItems > 0 ? "Indexed \(SearchViewModel.compactCount(totalItems))" : "Ready"
+            }
         }
     }
 
@@ -499,6 +661,16 @@ private struct SearchInputField: NSViewRepresentable {
 
         if textField.stringValue != text {
             textField.stringValue = text
+        }
+
+        if textField.placeholderAttributedString?.string != placeholder {
+            textField.placeholderAttributedString = NSAttributedString(
+                string: placeholder,
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 18, weight: .regular),
+                    .foregroundColor: NSColor.placeholderTextColor,
+                ]
+            )
         }
 
         if context.coordinator.lastFocusToken != focusRequestToken,

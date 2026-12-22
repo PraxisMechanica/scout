@@ -411,6 +411,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .intersection([.command, .option, .control, .shift])
 
         switch event.keyCode {
+        case 48: // Tab / Shift-Tab
+            if modifiers.intersection([.command, .option, .control]).isEmpty {
+                let isBacktab = modifiers.contains(.shift) || event.characters == "\u{19}"
+                viewModel.cycleTab(reverse: isBacktab)
+                return true
+            }
+
         case 53: // Escape
             if quickLook?.isPreviewVisible == true {
                 quickLook?.closePreviewIfVisible()
@@ -448,6 +455,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         default:
             break
+        }
+
+        if modifiers == [.command, .shift],
+           event.charactersIgnoringModifiers?.lowercased() == "f"
+        {
+            viewModel.openInFinderSpotlight()
+            return true
         }
 
         if modifiers == .command, event.charactersIgnoringModifiers == "," {

@@ -48,6 +48,16 @@ Scout discovers macOS System Settings panes dynamically from ExtensionKit `.appe
 
 Scout also includes a pure-Swift offline calculator built with a recursive-descent parser. It evaluates arithmetic, right-associative exponents (`2 ^ 3 ^ 2`), thousands separators, and percentages (such as `15% of 85` and `100 + 15%`) locally with zero network calls or script evaluation, and pressing `↩` copies the formatted result to the clipboard.
 
+### In-HUD Search Tabs
+
+Press `Tab` or `⇧Tab` inside Scout's search head-up display (HUD) to cycle between search providers in place with zero Accessibility permissions:
+
+- **Scout** searches Scout's local APFS index, System Settings panes, and offline calculator.
+- **Spotlight** runs a live `NSMetadataQuery` over the macOS metadata daemon (`mds`) index to search file contents and metadata directly inside Scout.
+- **Raycast ↗** appears only when Raycast is installed, copies the current query to the clipboard, and launches Raycast when you press `↩`.
+
+Press `⌘⇧F` to hand the current query to native Finder Spotlight search through `NSWorkspace.showSearchResults`.
+
 ### Prefix Filters and Keyboard Navigation
 
 Prefix filters restrict a query to a single item kind before ranking runs:
@@ -68,6 +78,8 @@ Use these keyboard shortcuts while Scout is active:
 | --- | --- |
 | `⌘Space` | Toggle Scout when swapped with Spotlight |
 | `⌥Space` | Toggle Spotlight when swapped, or toggle Scout as fallback |
+| `Tab` / `⇧Tab` | Cycle search tabs (`Scout`, `Spotlight`, and `Raycast ↗` when installed) |
+| `⌘⇧F` | Open query in Finder Spotlight |
 | `↑` / `↓` or `⌃N` / `⌃P` | Move selection |
 | `↩` | Open selected item, open System Settings pane, or copy calculator result |
 | `⌘↩` | Reveal selected item in Finder, open System Settings pane, or copy calculator result |
@@ -125,7 +137,7 @@ A Homebrew Cask template for release taps is available at [`packaging/homebrew/s
 
 ### Swap `⌘ + Space` and `⌥ + Space` with Spotlight
 
-Scout leaves macOS Spotlight intact on first launch, opens the search head-up display (HUD) automatically once, and binds `⌥ + Space` immediately:
+Scout leaves macOS Spotlight intact on first launch, opens the search HUD automatically once, and binds `⌥ + Space` immediately:
 
 - Click **Use `⌘Space`** in the HUD banner, or toggle **Use `⌘ + Space` for Scout** in the menu bar item or `⌘,` **Settings**, to move macOS Spotlight symbolic hotkey `64` to `⌥ + Space` so native Spotlight stays available one chord away.
 - Toggle **Move Spotlight to `⌥ + Space`** off inside `⌘,` **Settings** if you prefer to disable Spotlight hotkey `64` completely and bind `⌥ + Space` for Scout.
