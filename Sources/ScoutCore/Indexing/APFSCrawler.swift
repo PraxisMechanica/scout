@@ -21,9 +21,15 @@ public struct APFSCrawler: FileSystemCrawler {
     ]
 
     private let config: SearchConfig
+    private let normalizedRoots: Set<String>
 
     public init(config: SearchConfig) {
         self.config = config
+        self.normalizedRoots = Set(
+            config.roots
+                .map(Self.normalizePath)
+                .filter { !$0.isEmpty }
+        )
     }
 
     public func crawl(
@@ -207,7 +213,7 @@ public struct APFSCrawler: FileSystemCrawler {
                 size: Int64(max(0, st.st_size))
             )
         case S_IFDIR:
-            guard !config.excludedDirectoryNames.contains(name) else {
+            guard !isExcludedDirectory(name: name, path: normalized) else {
                 return nil
             }
             if ext == "app" {
@@ -702,7 +708,7 @@ public struct APFSCrawler: FileSystemCrawler {
             }
 
         case VDIR.rawValue:
-            guard !config.excludedDirectoryNames.contains(name) else {
+            guard !isExcludedDirectory(name: name, path: fullPath) else {
                 return
             }
 
@@ -868,6 +874,20 @@ public struct APFSCrawler: FileSystemCrawler {
             }
         }
         return false
+    }
+
+    static func isHiddenDirectoryName(_ name: String) -> Bool {
+        name.hasPrefix(".") && name != "." && name != ".."
+    }
+
+    private func isExcludedDirectory(name: String, path: String) -> Bool {
+        if config.excludedDirectoryNames.contains(name) {
+            return true
+        }
+        guard config.skipHiddenDirectories, Self.isHiddenDirectoryName(name) else {
+            return false
+        }
+        return !normalizedRoots.contains(path)
     }
 
     static func joinPath(parent: String, child: String) -> String {

@@ -8,6 +8,7 @@ public struct SearchConfig: Sendable {
     public let maxDepth: Int
     public let maxIndexedItems: Int
     public let enableVectorSearch: Bool
+    public let skipHiddenDirectories: Bool
 
     public init(
         roots: [String],
@@ -16,7 +17,8 @@ public struct SearchConfig: Sendable {
         databasePath: String,
         maxDepth: Int,
         maxIndexedItems: Int,
-        enableVectorSearch: Bool
+        enableVectorSearch: Bool,
+        skipHiddenDirectories: Bool = true
     ) {
         self.roots = roots
         self.excludedDirectoryNames = excludedDirectoryNames
@@ -25,6 +27,7 @@ public struct SearchConfig: Sendable {
         self.maxDepth = maxDepth
         self.maxIndexedItems = maxIndexedItems
         self.enableVectorSearch = enableVectorSearch
+        self.skipHiddenDirectories = skipHiddenDirectories
     }
 
     public static func `default`() -> SearchConfig {
@@ -89,7 +92,8 @@ public struct SearchConfig: Sendable {
             databasePath: databasePath,
             maxDepth: 10,
             maxIndexedItems: 250_000,
-            enableVectorSearch: true
+            enableVectorSearch: true,
+            skipHiddenDirectories: true
         )
     }
 }

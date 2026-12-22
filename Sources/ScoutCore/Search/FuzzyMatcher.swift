@@ -62,6 +62,9 @@ public enum FuzzyMatcher {
     private static let typoLeadingTokenBonus: Double = 8.0
 
     private static let allTermsInNameBonus: Double = 35.0
+    private static let parentOnlyMatchPenalty: Double = 25.0
+    private static let parentDepthPenaltyPerSegment: Double = 18.0
+    private static let parentDepthMaxPenalty: Double = 90.0
     private static let maxNameCompactnessPenalty: Double = 40.0
     private static let nameCompactnessRate: Double = 0.6
     private static let maxPathCompactnessPenalty: Double = 15.0
@@ -99,7 +102,7 @@ public enum FuzzyMatcher {
     // MARK: - Public API
 
     public static func prepare(_ query: ParsedQuery) -> PreparedQuery {
-        let lowerQuery = query.lowercase
+        let lowerQuery = normalizeConnectors(query.lowercase)
         let hasSlash = lowerQuery.contains("/")
         let isQueryASCII = isStrictASCII(lowerQuery)
         let lowerQueryBytes = isQueryASCII ? Array(lowerQuery.utf8) : []
@@ -297,6 +300,9 @@ public enum FuzzyMatcher {
             var combinedScore = totalScore / Double(prepared.terms.count)
             if nameMatchCount == prepared.terms.count {
                 combinedScore += allTermsInNameBonus
+            } else if !extContainsSlash {
+                let parentOnlyTerms = prepared.terms.count - nameMatchCount
+                combinedScore -= Double(parentOnlyTerms) * parentOnlyMatchPenalty
             }
 
             var isExactOrPrefix = false
@@ -475,7 +481,7 @@ public enum FuzzyMatcher {
         let multiplier = isSlashQuery ? 1.0 : pathMatchMultiplier
         let pathPenalty = min(maxPathCompactnessPenalty, Double(n) * pathCompactnessRate)
 
-        if let subStart = asciiFindSubstring(termBuf, in: pathBuf) {
+        if let subStart = asciiFindBoundarySubstring(termBuf, in: pathBuf, requireBoundary: !isSlashQuery) {
             let subEnd = subStart + m
             let isSuffix = (subEnd == n)
             let isBoundaryStart = subStart == 0 || isASCIIBoundary(
@@ -500,12 +506,21 @@ public enum FuzzyMatcher {
                 nameStartInPath: nameStartInPath,
                 nameLen: nameLen
             )
-            let finalScore = clampScore(rawScore * multiplier - pathPenalty)
+            let matchedInName = !mappedRanges.isEmpty
+            var depthPenalty: Double = 0
+            if !isSlashQuery && !matchedInName {
+                var segmentsAfter = 0
+                for idx in subEnd..<n where pathBuf[idx] == 0x2F { // '/'
+                    segmentsAfter += 1
+                }
+                depthPenalty = min(parentDepthMaxPenalty, Double(segmentsAfter) * parentDepthPenaltyPerSegment)
+            }
+            let finalScore = clampScore(rawScore * multiplier - pathPenalty - depthPenalty)
             return RawMatch(
                 score: finalScore,
                 ranges: mappedRanges,
                 isExactOrPrefix: isSlashQuery && isSuffix,
-                matchedInName: !mappedRanges.isEmpty
+                matchedInName: matchedInName
             )
         }
 
@@ -1024,15 +1039,17 @@ public enum FuzzyMatcher {
         return start
     }
 
-    private static func asciiFindSubstring(
+    private static func asciiFindBoundarySubstring(
         _ needle: UnsafeBufferPointer<UInt8>,
-        in haystack: UnsafeBufferPointer<UInt8>
+        in haystack: UnsafeBufferPointer<UInt8>,
+        requireBoundary: Bool
     ) -> Int? {
         let m = needle.count
         let n = haystack.count
         guard m > 0, m <= n else { return nil }
         let lastStart = n - m
         let first = needle[0]
+        var firstAnyMatch: Int?
 
         for start in 0...lastStart where foldASCII(haystack[start]) == first {
             var matched = true
@@ -1041,10 +1058,20 @@ public enum FuzzyMatcher {
                 break
             }
             if matched {
-                return start
+                let isBoundary = start == 0 || isASCIIBoundary(
+                    prev: haystack[start - 1],
+                    curr: haystack[start],
+                    next: (start + 1 < n) ? haystack[start + 1] : 0
+                )
+                if isBoundary {
+                    return start
+                }
+                if !requireBoundary && firstAnyMatch == nil {
+                    firstAnyMatch = start
+                }
             }
         }
-        return nil
+        return firstAnyMatch
     }
 
     private static func asciiComputeNameStartInPath(
@@ -1089,7 +1116,17 @@ public enum FuzzyMatcher {
         let stemEntries = buildStemEntries(from: nameEntries, stemEndCount: stemEndCount)
         let nameLen = nameChars.count
         let pathLen = item.lowercasePath.utf8.count
-        let nameCharMask = PathTokenizer.charMask(for: item.lowercaseName)
+        let normalizedLowerName = normalizeConnectors(item.lowercaseName)
+        let nameCharMask = PathTokenizer.charMask(for: normalizedLowerName)
+        let normalizedLowerPath = normalizeConnectors(item.lowercasePath)
+        let effectiveItemCharMask: UInt64
+        if normalizedLowerPath != item.lowercasePath {
+            effectiveItemCharMask = item.charMask | PathTokenizer.charMask(for: normalizedLowerPath)
+        } else if normalizedLowerName != item.lowercaseName {
+            effectiveItemCharMask = item.charMask | nameCharMask
+        } else {
+            effectiveItemCharMask = item.charMask
+        }
 
         // Lazily materialize path data only if needed.
         var cachedPathChars: [Character]?
@@ -1117,7 +1154,7 @@ public enum FuzzyMatcher {
 
             let raw: RawMatch?
             if term.hasSlash {
-                if term.mask != 0 && (item.charMask & term.mask) != term.mask {
+                if term.mask != 0 && (effectiveItemCharMask & term.mask) != term.mask {
                     return nil
                 }
                 let pathData = getPathData()
@@ -1141,7 +1178,7 @@ public enum FuzzyMatcher {
                     stemEndCount: stemEndCount,
                     nameLen: nameLen,
                     pathLen: pathLen,
-                    itemCharMask: item.charMask,
+                    itemCharMask: effectiveItemCharMask,
                     getPathData: getPathData
                 )
             }
@@ -1167,7 +1204,7 @@ public enum FuzzyMatcher {
 
             let termMatch: RawMatch?
             if term.hasSlash {
-                if term.mask != 0 && (item.charMask & term.mask) != term.mask {
+                if term.mask != 0 && (effectiveItemCharMask & term.mask) != term.mask {
                     return nil
                 }
                 let pathData = getPathData()
@@ -1191,7 +1228,7 @@ public enum FuzzyMatcher {
                     stemEndCount: stemEndCount,
                     nameLen: nameLen,
                     pathLen: pathLen,
-                    itemCharMask: item.charMask,
+                    itemCharMask: effectiveItemCharMask,
                     getPathData: getPathData
                 )
             }
@@ -1207,6 +1244,9 @@ public enum FuzzyMatcher {
         var combinedScore = totalScore / Double(prepared.terms.count)
         if nameMatchCount == prepared.terms.count {
             combinedScore += allTermsInNameBonus
+        } else if !prepared.hasSlash {
+            let parentOnlyTerms = prepared.terms.count - nameMatchCount
+            combinedScore -= Double(parentOnlyTerms) * parentOnlyMatchPenalty
         }
 
         var isExactOrPrefix = false
@@ -1401,7 +1441,7 @@ public enum FuzzyMatcher {
         let multiplier = isSlashQuery ? 1.0 : pathMatchMultiplier
         let pathPenalty = min(maxPathCompactnessPenalty, Double(pathCharCount) * pathCompactnessRate)
 
-        if let subStart = findSubstring(termChars, in: pathEntries) {
+        if let subStart = findBoundarySubstring(termChars, in: pathEntries, requireBoundary: !isSlashQuery) {
             let subEnd = subStart + termChars.count
             let isSuffix = (subEnd == pathCharCount)
             let isBoundaryStart = pathEntries[subStart].isBoundary
@@ -1423,12 +1463,21 @@ public enum FuzzyMatcher {
                 nameStartInPath: nameStartInPath,
                 nameLen: nameLen
             )
-            let finalScore = clampScore(rawScore * multiplier - pathPenalty)
+            let matchedInName = !mappedRanges.isEmpty
+            var depthPenalty: Double = 0
+            if !isSlashQuery && !matchedInName {
+                var segmentsAfter = 0
+                for idx in subEnd..<pathEntries.count where pathEntries[idx].char == "/" {
+                    segmentsAfter += 1
+                }
+                depthPenalty = min(parentDepthMaxPenalty, Double(segmentsAfter) * parentDepthPenaltyPerSegment)
+            }
+            let finalScore = clampScore(rawScore * multiplier - pathPenalty - depthPenalty)
             return RawMatch(
                 score: finalScore,
                 ranges: mappedRanges,
                 isExactOrPrefix: isSlashQuery && isSuffix,
-                matchedInName: !mappedRanges.isEmpty
+                matchedInName: matchedInName
             )
         }
 
@@ -1798,7 +1847,7 @@ public enum FuzzyMatcher {
                 isBoundary = Self.isBoundary(prev: prev, curr: curr, next: next)
             }
 
-            let lowered = curr.lowercased()
+            let lowered = normalizeConnectors(curr.lowercased())
             var isFirstScalarChar = true
             for lc in lowered {
                 entries.append(
@@ -1869,12 +1918,17 @@ public enum FuzzyMatcher {
         return true
     }
 
-    private static func findSubstring(_ needle: [Character], in haystack: [TargetEntry]) -> Int? {
+    private static func findBoundarySubstring(
+        _ needle: [Character],
+        in haystack: [TargetEntry],
+        requireBoundary: Bool
+    ) -> Int? {
         let m = needle.count
         let n = haystack.count
         guard m > 0, m <= n else { return nil }
         let lastStart = n - m
         let first = needle[0]
+        var firstAnyMatch: Int?
 
         for start in 0...lastStart where haystack[start].char == first {
             var matched = true
@@ -1883,10 +1937,45 @@ public enum FuzzyMatcher {
                 break
             }
             if matched {
-                return start
+                if haystack[start].isBoundary {
+                    return start
+                }
+                if !requireBoundary && firstAnyMatch == nil {
+                    firstAnyMatch = start
+                }
             }
         }
+        return firstAnyMatch
+    }
+
+    @inline(__always)
+    private static func isSpecialConnector(_ scalar: Unicode.Scalar) -> Bool {
+        let v = scalar.value
+        return (v >= 0x2010 && v <= 0x2015) || v == 0x00A0
+    }
+
+    @inline(__always)
+    private static func normalizedConnector(_ scalar: Unicode.Scalar) -> Unicode.Scalar? {
+        let v = scalar.value
+        if v >= 0x2010 && v <= 0x2015 {
+            return Unicode.Scalar(0x2D)
+        }
+        if v == 0x00A0 {
+            return Unicode.Scalar(0x20)
+        }
         return nil
+    }
+
+    private static func normalizeConnectors(_ text: String) -> String {
+        guard text.unicodeScalars.contains(where: { isSpecialConnector($0) }) else {
+            return text
+        }
+        var result = String()
+        result.reserveCapacity(text.utf8.count)
+        for scalar in text.unicodeScalars {
+            result.unicodeScalars.append(normalizedConnector(scalar) ?? scalar)
+        }
+        return result
     }
 
     private static func computeNameStartInPath(

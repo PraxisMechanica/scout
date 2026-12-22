@@ -617,7 +617,7 @@ public final class SearchEngine: @unchecked Sendable {
         let dirExt = Self.lowercaseExtension(of: dirName)
         let isOpaque = Self.opaqueBundleExtensions.contains(dirExt)
 
-        if selfItem.kind == .folder && !isOpaque && !config.excludedDirectoryNames.contains(dirName) {
+        if selfItem.kind == .folder && !isOpaque && !isDirectoryExcluded(name: dirName, path: normalized) {
             let remainingDepth: Int?
             if isRootDirectory {
                 remainingDepth = config.maxDepth
@@ -894,10 +894,20 @@ public final class SearchEngine: @unchecked Sendable {
         if isPathExcluded(path) {
             return true
         }
-        if isDirectory && config.excludedDirectoryNames.contains(Self.lastPathComponent(of: path)) {
+        if isDirectory && isDirectoryExcluded(name: Self.lastPathComponent(of: path), path: path) {
             return true
         }
         return false
+    }
+
+    private func isDirectoryExcluded(name: String, path: String) -> Bool {
+        if config.excludedDirectoryNames.contains(name) {
+            return true
+        }
+        guard config.skipHiddenDirectories, APFSCrawler.isHiddenDirectoryName(name) else {
+            return false
+        }
+        return !normalizedRoots.contains(path)
     }
 
     private func isPathExcluded(_ normalizedPath: String) -> Bool {
@@ -917,6 +927,9 @@ public final class SearchEngine: @unchecked Sendable {
         for idx in 0..<limit {
             let component = components[idx]
             if config.excludedDirectoryNames.contains(component) {
+                return true
+            }
+            if config.skipHiddenDirectories && APFSCrawler.isHiddenDirectoryName(component) {
                 return true
             }
             let ext = Self.lowercaseExtension(of: component)
@@ -969,13 +982,15 @@ public final class SearchEngine: @unchecked Sendable {
             let excludedPathPrefixes: [String]
             let maxDepth: Int
             let maxIndexedItems: Int
+            let skipHiddenDirectories: Bool
         }
         let payload = Payload(
             roots: config.roots,
             excludedDirectoryNames: config.excludedDirectoryNames.sorted(),
             excludedPathPrefixes: config.excludedPathPrefixes.sorted(),
             maxDepth: config.maxDepth,
-            maxIndexedItems: config.maxIndexedItems
+            maxIndexedItems: config.maxIndexedItems,
+            skipHiddenDirectories: config.skipHiddenDirectories
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -990,6 +1005,7 @@ public final class SearchEngine: @unchecked Sendable {
             config.excludedPathPrefixes.sorted().joined(separator: "\0"),
             String(config.maxDepth),
             String(config.maxIndexedItems),
+            String(config.skipHiddenDirectories),
         ].joined(separator: "\u{1}")
     }
 

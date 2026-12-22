@@ -42,6 +42,7 @@ public final class InMemoryFileSystem: FileSystemCrawler, FileSystemWatcherFacto
     private static let maxEventHistory = 1_024
 
     private let config: SearchConfig
+    private let normalizedRoots: Set<String>
     private let normalizedExcludedPrefixes: [(exact: String, withSlash: String)]
     private let lock = NSLock()
 
@@ -63,6 +64,11 @@ public final class InMemoryFileSystem: FileSystemCrawler, FileSystemWatcherFacto
         inaccessibleRoots: Set<String> = []
     ) {
         self.config = config
+        self.normalizedRoots = Set(
+            config.roots
+                .map(APFSCrawler.normalizePath)
+                .filter { !$0.isEmpty }
+        )
         self.normalizedExcludedPrefixes = APFSCrawler.normalizeExcludedPrefixes(config.excludedPathPrefixes)
         self.inaccessibleRoots = Set(
             inaccessibleRoots
@@ -240,7 +246,7 @@ public final class InMemoryFileSystem: FileSystemCrawler, FileSystemWatcherFacto
             return nil
         }
 
-        if entry.kind == .folder && config.excludedDirectoryNames.contains(entry.name) {
+        if entry.kind == .folder && isExcludedDirectory(name: entry.name, path: normalized) {
             return nil
         }
 
@@ -584,7 +590,7 @@ public final class InMemoryFileSystem: FileSystemCrawler, FileSystemWatcherFacto
                     }
 
                 case .folder:
-                    guard !config.excludedDirectoryNames.contains(child.name) else { continue }
+                    guard !isExcludedDirectory(name: child.name, path: child.path) else { continue }
 
                     let ext = APFSCrawler.lowercaseExtension(of: child.name)
                     if ext == "app" {
@@ -678,6 +684,16 @@ public final class InMemoryFileSystem: FileSystemCrawler, FileSystemWatcherFacto
         for watcher in targetWatchers {
             watcher.deliver(batch)
         }
+    }
+
+    private func isExcludedDirectory(name: String, path: String) -> Bool {
+        if config.excludedDirectoryNames.contains(name) {
+            return true
+        }
+        guard config.skipHiddenDirectories, APFSCrawler.isHiddenDirectoryName(name) else {
+            return false
+        }
+        return !normalizedRoots.contains(path)
     }
 
     private func makeItem(for entry: Entry) -> IndexedItem {
