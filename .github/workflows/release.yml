@@ -2,12 +2,14 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version override (without leading v, e.g. 0.1.0)'
+        description: 'Version override (without leading v, e.g. 0.2.0)'
         required: false
         type: string
 
@@ -15,22 +17,22 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: true
+  group: release
+  cancel-in-progress: false
 
 jobs:
   release:
     name: Build, Sign, and Publish Release
     runs-on: macos-15
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Run release test suite
-        run: ./scripts/test.sh --release
-
-      - name: Derive release version
+      - name: Determine release version
         id: version
         env:
           INPUT_VERSION: ${{ inputs.version }}
@@ -38,17 +40,94 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
         run: |
           set -euo pipefail
+          SHOULD_RELEASE="false"
+          CREATE_TAG="false"
+          BUMP="none"
+          REASON=""
+          VERSION=""
+          TAG=""
+
           if [[ -n "$INPUT_VERSION" ]]; then
             VERSION="${INPUT_VERSION#v}"
+            if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Invalid version override '$INPUT_VERSION' (expected MAJOR.MINOR.PATCH with optional leading v)."
+              exit 1
+            fi
+            TAG="v$VERSION"
+            SHOULD_RELEASE="true"
+            BUMP="manual"
+            REASON="manual_override"
+            if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
+              CREATE_TAG="false"
+            else
+              CREATE_TAG="true"
+            fi
           elif [[ "$REF_TYPE" == "tag" ]]; then
             VERSION="${REF_NAME#v}"
+            TAG="$REF_NAME"
+            if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              SHOULD_RELEASE="false"
+              CREATE_TAG="false"
+              BUMP="none"
+              REASON="non_semver_tag"
+              echo "::notice::Skipping release for non-SemVer tag '$REF_NAME'."
+            else
+              SHOULD_RELEASE="true"
+              CREATE_TAG="false"
+              BUMP="tag"
+              REASON="tag_push"
+            fi
           else
-            VERSION="0.1.0"
+            SHOULD_TAG=""
+            SEMVER_ENV="$(./scripts/next-semver.sh --format env)"
+            while IFS='=' read -r k v; do
+              case "$k" in
+                SHOULD_TAG) SHOULD_TAG="$v" ;;
+                REASON) REASON="$v" ;;
+                BUMP) BUMP="$v" ;;
+                VERSION) VERSION="$v" ;;
+                TAG) TAG="$v" ;;
+              esac
+            done <<< "$SEMVER_ENV"
+
+            if [[ "$SHOULD_TAG" == "true" ]]; then
+              SHOULD_RELEASE="true"
+              CREATE_TAG="true"
+            else
+              SHOULD_RELEASE="false"
+              CREATE_TAG="false"
+              echo "::notice::Skipping release (reason: $REASON, current version: ${VERSION:-none})."
+            fi
           fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Release version: $VERSION"
+
+          {
+            echo "version=$VERSION"
+            echo "tag=$TAG"
+            echo "should_release=$SHOULD_RELEASE"
+            echo "create_tag=$CREATE_TAG"
+            echo "bump=$BUMP"
+            echo "reason=$REASON"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release decision: should_release=$SHOULD_RELEASE create_tag=$CREATE_TAG version=$VERSION tag=$TAG bump=$BUMP reason=$REASON"
+
+      - name: Cache Swift build artifacts
+        if: steps.version.outputs.should_release == 'true'
+        uses: actions/cache@v4
+        with:
+          path: .build
+          key: release-${{ runner.os }}-${{ runner.arch }}-swift-${{ hashFiles('Package.swift') }}
+          restore-keys: |
+            release-${{ runner.os }}-${{ runner.arch }}-swift-
+
+      - name: Run release test suite
+        if: steps.version.outputs.should_release == 'true'
+        run: |
+          /bin/bash ./scripts/test-next-semver.sh
+          perl -e 'alarm 90; exec @ARGV' -- ./scripts/test.sh --release
 
       - name: Check signing secrets
+        if: steps.version.outputs.should_release == 'true'
         id: signing
         env:
           DEVELOPER_ID_CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
@@ -68,7 +147,7 @@ jobs:
           fi
 
       - name: Import Developer ID certificate into temporary keychain
-        if: steps.signing.outputs.enabled == 'true'
+        if: steps.version.outputs.should_release == 'true' && steps.signing.outputs.enabled == 'true'
         env:
           DEVELOPER_ID_CERT_P12: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
           DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
@@ -113,6 +192,7 @@ jobs:
           rm -f "$CERT_PATH"
 
       - name: Build and sign universal bundle, DMG, and ZIP
+        if: steps.version.outputs.should_release == 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
           BUILD_NUMBER: ${{ github.run_number }}
@@ -145,7 +225,7 @@ jobs:
           fi
 
       - name: Notarize and staple Scout.app and DMG
-        if: steps.signing.outputs.enabled == 'true'
+        if: steps.version.outputs.should_release == 'true' && steps.signing.outputs.enabled == 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -180,6 +260,7 @@ jobs:
           ./scripts/notarize.sh "$DMG_PATH"
 
       - name: Generate SHA256SUMS.txt
+        if: steps.version.outputs.should_release == 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -188,10 +269,43 @@ jobs:
           shasum -a 256 "Scout-${VERSION}-universal.dmg" "Scout-${VERSION}-universal.zip" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Create and push annotated SemVer tag
+        if: steps.version.outputs.should_release == 'true' && steps.version.outputs.create_tag == 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --tags origin
+
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
+            TAG_COMMIT="$(git rev-parse "${TAG}^{commit}")"
+            if [[ "$TAG_COMMIT" != "$TARGET_SHA" ]]; then
+              echo "::error::Tag $TAG already exists and points to $TAG_COMMIT (expected $TARGET_SHA)."
+              exit 1
+            fi
+            echo "::notice::Tag $TAG already points to $TARGET_SHA; skipping tag creation."
+            exit 0
+          fi
+
+          EXISTING="$(git tag --points-at HEAD 'v[0-9]*.[0-9]*.[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -vxF "$TAG" | head -n 1 || true)"
+          if [[ -n "$EXISTING" ]]; then
+            echo "::error::HEAD is already tagged with $EXISTING instead of $TAG; aborting to avoid publishing a mismatched release."
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" "$TARGET_SHA" -m "Release $TAG"
+          git push origin "refs/tags/$TAG"
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: steps.version.outputs.should_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ steps.version.outputs.tag }}
           generate_release_notes: true
           files: |
             ${{ env.RELEASE_OUT_DIR }}/Scout-${{ steps.version.outputs.version }}-universal.dmg
