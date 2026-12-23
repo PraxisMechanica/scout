@@ -66,7 +66,7 @@ cd scout
 open /Applications/Scout.app
 ```
 
-**Prebuilt archive (`v0.1.0`):** Download `Scout-0.1.0-universal.dmg` (1.6 MB) from [Scout v0.1.0](https://github.com/PraxisMechanica/scout/releases/tag/v0.1.0). The `v0.1.0` archive is ad-hoc signed until Apple Developer ID notarization is configured (which triggers macOS Gatekeeper prompts) and predates the in-HUD search tabs, `⌘⇧F` Finder handoff, and index-hygiene updates on `main`.
+**Prebuilt archive:** Download `Scout-<version>-universal.dmg` from the [latest GitHub Release](https://github.com/PraxisMechanica/scout/releases/latest) (universal `arm64` and `x86_64`, with `SHA256SUMS.txt`). Release archives are ad-hoc signed until Apple Developer ID notarization is configured, so building locally from source avoids macOS Gatekeeper prompts.
 
 **Reclaiming `⌘ + Space`:**
 
@@ -100,7 +100,9 @@ Inspect or update Spotlight symbolic hotkey `64` from the terminal:
 </details>
 
 <details>
-<summary><strong>Running tests, universal packaging, notarization, and Homebrew Cask</strong></summary>
+<summary><strong>Running tests, automated releases, notarization, and Homebrew Cask</strong></summary>
+
+Each commit pushed to `main` automatically computes the next Semantic Versioning (SemVer) tag with `./scripts/next-semver.sh` (`feat!:` or a `BREAKING CHANGE:` footer bumps major, `feat:` bumps minor, and other commits bump patch), pushes the annotated `vX.Y.Z` tag, and publishes universal release archives. Include `[skip release]` in a commit message to skip tagging for that commit.
 
 ```bash
 # Run the Swift Testing suite
@@ -108,10 +110,10 @@ Inspect or update Spotlight symbolic hotkey `64` from the terminal:
 ./scripts/test.sh --release
 
 # Build universal .dmg and .zip artifacts
-./scripts/bundle.sh --universal --dmg --zip --version 0.1.0
+./scripts/bundle.sh --universal --dmg --zip --version 0.2.0
 
 # Submit to Apple notarization, staple, and validate
-./scripts/notarize.sh build/Scout-0.1.0-universal.dmg --keychain-profile notary-profile
+./scripts/notarize.sh build/Scout-0.2.0-universal.dmg --keychain-profile notary-profile
 ```
 
 A Homebrew Cask template is available at [`packaging/homebrew/scout.rb`](packaging/homebrew/scout.rb).

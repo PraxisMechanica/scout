@@ -11,7 +11,23 @@ SIGN_IDENTITY_EXPLICIT=0
 if [[ -n "$SIGN_IDENTITY" ]]; then
     SIGN_IDENTITY_EXPLICIT=1
 fi
-VERSION="0.1.0"
+detect_default_version() {
+    local latest_tag=""
+    if command -v git >/dev/null 2>&1; then
+        latest_tag="$(
+            git -C "$REPO_ROOT" tag -l 'v[0-9]*.[0-9]*.[0-9]*' --merged HEAD --sort=-v:refname 2>/dev/null \
+                | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+                | head -n 1 || true
+        )"
+    fi
+    if [[ -n "$latest_tag" ]]; then
+        printf '%s' "${latest_tag#v}"
+    else
+        printf '%s' "0.1.0"
+    fi
+}
+
+VERSION="$(detect_default_version)"
 BUILD_NUMBER="1"
 UNIVERSAL=0
 MAKE_DMG=0
@@ -27,7 +43,7 @@ signature, and optionally creates distributable DMG/ZIP archives.
 Options:
   --out <dir>         Output directory for artifacts (default: <repo>/build)
   --sign <identity>   Code signing identity (overrides CODESIGN_IDENTITY and auto-detection)
-  --version <semver>  CFBundleShortVersionString (default: 0.1.0)
+  --version <semver>  CFBundleShortVersionString (default: latest git tag or 0.1.0)
   --build <num>       CFBundleVersion (default: 1)
   --universal         Build universal binary (arm64 + x86_64)
   --dmg               Create <out>/Scout-<version>-<arch>.dmg

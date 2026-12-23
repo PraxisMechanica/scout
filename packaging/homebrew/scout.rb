@@ -5,9 +5,9 @@
 #      from the GitHub Release's SHA256SUMS.txt asset.
 
 cask "scout" do
-  version "0.1.0"
-  # Checksum for Scout-0.1.0-universal.dmg from v0.1.0 SHA256SUMS.txt.
-  sha256 "e3f14969f466ed56b9e9be6e96b496b3799f1836ccc2987290cb4c3a84b924e7"
+  version "0.2.0"
+  # Checksum for Scout-0.2.0-universal.dmg from v0.2.0 SHA256SUMS.txt.
+  sha256 "55b04e2e854d57a08e856175f6b08a75da821d8cb486b00df62e490c121998df"
 
   url "https://github.com/PraxisMechanica/scout/releases/download/v#{version}/Scout-#{version}-universal.dmg"
   name "Scout"

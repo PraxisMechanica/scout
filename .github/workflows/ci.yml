@@ -39,5 +39,6 @@ jobs:
       - name: Lint shell scripts and typecheck example
         run: |
           bash -n scripts/*.sh
+          ./scripts/test-next-semver.sh
           MODULE_DIR="$(swift build --show-bin-path)/Modules"
           swiftc -typecheck -warnings-as-errors -swift-version 6 -I "$MODULE_DIR" Examples/FileContentSearchSourceExample.swift
