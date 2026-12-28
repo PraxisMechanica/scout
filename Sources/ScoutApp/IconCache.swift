@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ScoutCore
 
 @MainActor
 final class IconCache {
@@ -8,6 +9,20 @@ final class IconCache {
 
     init(countLimit: Int = 400) {
         cache.countLimit = countLimit
+    }
+
+    private static let systemSettingsAppPath = "/System/Applications/System Settings.app"
+
+    func icon(for item: IndexedItem) -> NSImage {
+        if item.kind == .systemSetting {
+            if FileManager.default.fileExists(atPath: item.path) {
+                return icon(forPath: item.path)
+            }
+            if FileManager.default.fileExists(atPath: Self.systemSettingsAppPath) {
+                return icon(forPath: Self.systemSettingsAppPath)
+            }
+        }
+        return icon(forPath: item.path)
     }
 
     func icon(forPath path: String) -> NSImage {

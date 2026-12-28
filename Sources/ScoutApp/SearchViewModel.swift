@@ -64,6 +64,7 @@ final class SearchViewModel: ObservableObject {
     let settings: ScoutSettings
     let iconCache: IconCache
     private let spotlightSource: SpotlightSearchSource
+    private let systemSettingsSource: SystemSettingsSearchSource
 
     var isBundledApp: Bool {
         Bundle.main.bundleURL.pathExtension == "app"
@@ -101,12 +102,16 @@ final class SearchViewModel: ObservableObject {
         engine: SearchEngine,
         settings: ScoutSettings? = nil,
         iconCache: IconCache? = nil,
-        spotlightSource: SpotlightSearchSource = SpotlightSearchSource()
+        spotlightSource: SpotlightSearchSource = SpotlightSearchSource(),
+        systemSettingsSource: SystemSettingsSearchSource? = nil
     ) {
         self.engine = engine
         self.settings = settings ?? ScoutSettings()
         self.iconCache = iconCache ?? IconCache()
         self.spotlightSource = spotlightSource
+        self.systemSettingsSource = systemSettingsSource
+            ?? engine.systemSettingsSource
+            ?? SystemSettingsSearchSource(database: engine.database)
         self.availableTabs = ExternalLauncherHelper.availableTabs()
         self.spotlightState = SpotlightHotkeyHelper.currentState()
         self.launchAtLoginEnabled = Bundle.main.bundleURL.pathExtension == "app"
@@ -117,7 +122,11 @@ final class SearchViewModel: ObservableObject {
         guard !activeTab.isExternal, matches.indices.contains(selectedIndex) else {
             return nil
         }
-        return URL(fileURLWithPath: matches[selectedIndex].item.path)
+        let match = matches[selectedIndex]
+        guard match.matchSource != .systemSetting else {
+            return nil
+        }
+        return URL(fileURLWithPath: match.item.path)
     }
 
     var activeBanner: SearchHUDBanner? {
@@ -280,9 +289,13 @@ final class SearchViewModel: ObservableObject {
             return
         }
         guard let target = resolveIndex(index) else { return }
-        let item = matches[target].item
-        engine.recordSelection(query: query, item: item)
-        NSWorkspace.shared.open(URL(fileURLWithPath: item.path))
+        let match = matches[target]
+        engine.recordSelection(query: query, match: match)
+        if let rawURL = match.actionURL, let url = URL(string: rawURL) {
+            NSWorkspace.shared.open(url)
+        } else {
+            NSWorkspace.shared.open(URL(fileURLWithPath: match.item.path))
+        }
         onHidePanel?()
     }
 
@@ -303,19 +316,28 @@ final class SearchViewModel: ObservableObject {
 
     func revealInFinder(at index: Int? = nil) {
         guard let target = resolveIndex(index) else { return }
-        let item = matches[target].item
-        engine.recordSelection(query: query, item: item)
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
+        let match = matches[target]
+        if match.matchSource == .systemSetting {
+            openMatch(at: target)
+            return
+        }
+        engine.recordSelection(query: query, match: match)
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: match.item.path)])
         onHidePanel?()
     }
 
     func copyPath(at index: Int? = nil) {
         guard let target = resolveIndex(index) else { return }
-        let item = matches[target].item
+        let match = matches[target]
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString(item.path, forType: .string)
-        showToast("Copied path")
+        if let rawURL = match.actionURL {
+            pasteboard.setString(rawURL, forType: .string)
+            showToast("Copied settings URL")
+        } else {
+            pasteboard.setString(match.item.path, forType: .string)
+            showToast("Copied path")
+        }
     }
 
     func setReplaceSpotlightCmdSpace(_ enabled: Bool) {
@@ -516,6 +538,7 @@ final class SearchViewModel: ObservableObject {
             notifyDesiredHeight()
 
             let spotlightSource = self.spotlightSource
+            let systemSettingsSource = self.systemSettingsSource
             searchTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 120_000_000)
                 guard !Task.isCancelled,
@@ -528,7 +551,14 @@ final class SearchViewModel: ObservableObject {
 
                 let clock = ContinuousClock()
                 let start = clock.now
-                let results = await spotlightSource.search(query: ParsedQuery(rawQuery), limit: 25)
+                let parsed = ParsedQuery(rawQuery)
+                async let spotlightHits = spotlightSource.search(query: parsed, limit: 25)
+                async let settingsHits = systemSettingsSource.search(query: parsed, limit: 25)
+                let results = HybridRanker.merge(
+                    sourceMatches: [await settingsHits, await spotlightHits],
+                    limit: 25,
+                    kindFilter: parsed.kindFilter
+                )
                 let duration = start.duration(to: clock.now)
                 let elapsedMs = Double(duration.components.seconds) * 1_000.0
                     + Double(duration.components.attoseconds) / 1_000_000_000_000_000.0

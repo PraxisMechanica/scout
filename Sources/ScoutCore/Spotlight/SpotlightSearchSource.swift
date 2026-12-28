@@ -198,6 +198,8 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
             )
             subpredicates.append(notFolder)
             subpredicates.append(notApp)
+        case .systemSetting:
+            return nil
         case nil:
             break
         }
