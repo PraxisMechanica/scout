@@ -126,15 +126,19 @@ struct SystemSettingsSearchSourceTests {
         #expect(response.matches[1].matchSource == .filename)
 
         let fileRank = try #require(names.firstIndex(of: "privacy-and-operational-controls.md"))
-        let expectedIncidentals = ["Wallpaper", "Spotlight", "Screen Time"]
-        for incidental in expectedIncidentals {
+        let requiredIncidentals = ["Spotlight", "Screen Time"]
+        for incidental in requiredIncidentals {
             let incidentalRank = try #require(names.firstIndex(of: incidental))
             #expect(fileRank < incidentalRank)
             #expect(response.matches[incidentalRank].score <= 440.0)
         }
-        if let gameCenterRank = names.firstIndex(of: "Game Center") {
-            #expect(fileRank < gameCenterRank)
-            #expect(response.matches[gameCenterRank].score <= 440.0)
+        let incidentalSettings = response.matches.enumerated().filter { offset, match in
+            offset > 0 && match.item.kind == .systemSetting
+        }
+        #expect(!incidentalSettings.isEmpty)
+        for (incidentalRank, match) in incidentalSettings {
+            #expect(fileRank < incidentalRank)
+            #expect(match.score <= 440.0)
         }
 
         // Record 7 selections of Spotlight and 8 selections of Screen Time for "privacy"
@@ -162,6 +166,12 @@ struct SystemSettingsSearchSourceTests {
         #expect(afterBoost.matches[afterScreenTimeRank].frecencyScore <= 60.0)
         #expect(afterBoost.matches[afterScreenTimeRank].score < afterBoost.matches[afterFileRank].score)
         #expect(afterBoost.matches[afterSpotlightRank].score < afterBoost.matches[afterFileRank].score)
+        for (incidentalRank, match) in afterBoost.matches.enumerated()
+        where incidentalRank > 0 && match.item.kind == .systemSetting {
+            #expect(afterFileRank < incidentalRank)
+            #expect(match.score < afterBoost.matches[afterFileRank].score)
+            #expect(match.frecencyScore <= 60.0)
+        }
 
         // Record 4 selections of Privacy & Security (System Services incidental multi-token match)
         // for "time zone" and confirm Date & Time exact sub-pane title stays #1.
@@ -231,6 +241,21 @@ struct SystemSettingsSearchSourceTests {
                 name: "Calendar.app",
                 kind: .application
             ),
+            IndexedItem(
+                path: "/Applications/Microsoft Word.app",
+                name: "Microsoft Word.app",
+                kind: .application
+            ),
+            IndexedItem(
+                path: "/Users/test/Documents/mic_notes.txt",
+                name: "mic_notes.txt",
+                kind: .file
+            ),
+            IndexedItem(
+                path: "/Applications/CameraApp.app",
+                name: "CameraApp.app",
+                kind: .application
+            ),
         ]
         let engine = try Self.makeEngine(items: items, enableVectorSearch: true, catalog: liveCatalog)
 
@@ -247,10 +272,14 @@ struct SystemSettingsSearchSourceTests {
         #expect(calTop.item.name == "Calculator.app" || calTop.item.name == "Calendar.app")
         #expect(!calMatches.contains { $0.matchSource == .systemSetting })
 
-        // Verify 3-char "mic" and "cam" do not surface incidental System Settings index-bag matches.
+        // Verify 3-char "mic" and "cam" return positive app/file controls and do not surface
+        // incidental System Settings index-bag matches.
         let micMatches = (await engine.search("mic", limit: 50)).matches
+        #expect(micMatches.contains { $0.item.name == "Microsoft Word.app" })
+        #expect(micMatches.contains { $0.item.name == "mic_notes.txt" })
         #expect(micMatches.filter { $0.matchSource == .systemSetting }.isEmpty)
         let camMatches = (await engine.search("cam", limit: 50)).matches
+        #expect(camMatches.first?.item.name == "CameraApp.app")
         #expect(camMatches.filter { $0.matchSource == .systemSetting }.isEmpty)
         let micSettingsOnly = (await engine.search("settings:mic", limit: 50)).matches
         #expect(!micSettingsOnly.contains { $0.item.name == "Siri" })
@@ -401,6 +430,32 @@ struct SystemSettingsSearchSourceTests {
 
         let updatesTop = try #require((await engine.search("settings:updates", limit: 10)).matches.first)
         #expect(updatesTop.item.name == "Software Update")
+        #expect(updatesTop.id == "setting:com.apple.Software-Update-Settings.extension")
+        let updatesURL = try #require(updatesTop.actionURL)
+        #expect(
+            updatesURL.contains("Software-Update")
+                || updatesURL.contains("com.apple.preferences.softwareupdate")
+        )
+
+        let energyTop = try #require((await engine.search("settings:energy", limit: 10)).matches.first)
+        #expect(energyTop.matchSource == .systemSetting)
+        #expect(energyTop.id == "setting:com.apple.Battery-Settings.extension")
+        #expect(energyTop.actionURL?.contains("com.apple.Battery-Settings.extension") == true)
+        #expect(energyTop.item.name == "Battery")
+        #expect(energyTop.item.name != "About")
+
+        let energySaverTop = try #require((await engine.search("settings:energy saver", limit: 10)).matches.first)
+        #expect(energySaverTop.id == "setting:com.apple.Battery-Settings.extension")
+        #expect(energySaverTop.item.name != "About")
+
+        let desktopEngine = try Self.makeEngine(
+            catalog: MacOSSystemSettingsCatalog(isPortableMac: false, preferredLanguages: ["en"])
+        )
+        let desktopEnergyTop = try #require((await desktopEngine.search("settings:energy", limit: 10)).matches.first)
+        #expect(desktopEnergyTop.matchSource == .systemSetting)
+        #expect(desktopEnergyTop.id == "setting:com.apple.Battery-Settings.extension")
+        #expect(desktopEnergyTop.actionURL?.contains("com.apple.Battery-Settings.extension") == true)
+        #expect(desktopEnergyTop.item.name != "About")
 
         let cameraTop = try #require((await engine.search("settings:camera", limit: 10)).matches.first)
         #expect(cameraTop.item.name == "Privacy & Security")
@@ -812,6 +867,8 @@ struct SystemSettingsSearchSourceTests {
         #expect(byID["com.apple.wifi-settings-extension"]?.displayName == "Wi-Fi")
         #expect(byID["com.apple.Battery-Settings.extension"]?.displayName == "Battery")
         #expect(byID["com.apple.Battery-Settings.extension"]?.legacyBundleID == "com.apple.preference.battery")
+        #expect(byID["com.apple.Software-Update-Settings.extension"]?.displayName == "Software Update")
+        #expect(byID["com.apple.Software-Update-Settings.extension"]?.settingsURL == "x-apple.systempreferences:com.apple.Software-Update-Settings.extension")
         #expect(byID["com.apple.Spotlight-Settings.extension"]?.legacyBundleID == "com.apple.preference.spotlight")
         #expect(byID["com.apple.Spotlight-Settings.extension"]?.subPanes.allSatisfy {
             !($0.anchorURL?.contains("com.apple.preference.speech") ?? false)

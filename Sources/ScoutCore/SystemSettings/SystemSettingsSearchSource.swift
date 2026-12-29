@@ -295,6 +295,7 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
 
     public static let primarySynonymsByBundleID: [String: [String]] = [
         "com.apple.Appearance-Settings.extension": ["dark", "dark mode", "light mode", "theme"],
+        "com.apple.Battery-Settings.extension": ["energy", "energy saver"],
         "com.apple.BluetoothSettings": ["airpods"],
         "com.apple.Software-Update-Settings.extension": ["updates"],
         "com.apple.settings.PrivacySecurity.extension": ["permissions", "permission"],
