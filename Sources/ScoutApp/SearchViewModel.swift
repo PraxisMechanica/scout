@@ -43,6 +43,7 @@ final class SearchViewModel: ObservableObject {
     }
 
     @Published var matches: [SearchMatch] = []
+    private(set) var resultsQuery: String = ""
     @Published var selectedIndex: Int = 0
     @Published var elapsedMilliseconds: Double = 0
     @Published var totalIndexed: Int = 0
@@ -65,6 +66,9 @@ final class SearchViewModel: ObservableObject {
     let iconCache: IconCache
     private let spotlightSource: SpotlightSearchSource
     private let systemSettingsSource: SystemSettingsSearchSource
+    private let openURL: (URL) -> Bool
+    private let revealURLs: ([URL]) -> Void
+    private let copyText: (String) -> Void
 
     var isBundledApp: Bool {
         Bundle.main.bundleURL.pathExtension == "app"
@@ -103,7 +107,13 @@ final class SearchViewModel: ObservableObject {
         settings: ScoutSettings? = nil,
         iconCache: IconCache? = nil,
         spotlightSource: SpotlightSearchSource = SpotlightSearchSource(),
-        systemSettingsSource: SystemSettingsSearchSource? = nil
+        systemSettingsSource: SystemSettingsSearchSource? = nil,
+        openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
+        revealURLs: @escaping ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) },
+        copyText: @escaping (String) -> Void = {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString($0, forType: .string)
+        }
     ) {
         self.engine = engine
         self.settings = settings ?? ScoutSettings()
@@ -112,6 +122,9 @@ final class SearchViewModel: ObservableObject {
         self.systemSettingsSource = systemSettingsSource
             ?? engine.systemSettingsSource
             ?? SystemSettingsSearchSource(database: engine.database)
+        self.openURL = openURL
+        self.revealURLs = revealURLs
+        self.copyText = copyText
         self.availableTabs = ExternalLauncherHelper.availableTabs()
         self.spotlightState = SpotlightHotkeyHelper.currentState()
         self.launchAtLoginEnabled = Bundle.main.bundleURL.pathExtension == "app"
@@ -223,6 +236,7 @@ final class SearchViewModel: ObservableObject {
             isSearchingSpotlight = false
             selectedIndex = 0
             matches = []
+            resultsQuery = ""
             onSelectionChanged?(nil)
             scheduleSearch(for: query)
         } else if matches.isEmpty {
@@ -244,6 +258,7 @@ final class SearchViewModel: ObservableObject {
         selectedIndex = 0
         isSearchingSpotlight = false
         matches = []
+        resultsQuery = ""
         onSelectionChanged?(nil)
 
         switch tab {
@@ -290,11 +305,14 @@ final class SearchViewModel: ObservableObject {
         }
         guard let target = resolveIndex(index) else { return }
         let match = matches[target]
-        engine.recordSelection(query: query, match: match)
+        let opened: Bool
         if let rawURL = match.actionURL, let url = URL(string: rawURL) {
-            NSWorkspace.shared.open(url)
+            opened = openURL(url)
         } else {
-            NSWorkspace.shared.open(URL(fileURLWithPath: match.item.path))
+            opened = openURL(URL(fileURLWithPath: match.item.path))
+        }
+        if opened {
+            engine.recordSelection(query: resultsQuery, match: match)
         }
         onHidePanel?()
     }
@@ -318,24 +336,25 @@ final class SearchViewModel: ObservableObject {
         guard let target = resolveIndex(index) else { return }
         let match = matches[target]
         if match.matchSource == .systemSetting {
-            openMatch(at: target)
+            if let rawURL = match.actionURL, let url = URL(string: rawURL) {
+                _ = openURL(url)
+                onHidePanel?()
+            }
             return
         }
-        engine.recordSelection(query: query, match: match)
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: match.item.path)])
+        revealURLs([URL(fileURLWithPath: match.item.path)])
         onHidePanel?()
     }
 
     func copyPath(at index: Int? = nil) {
         guard let target = resolveIndex(index) else { return }
         let match = matches[target]
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
+        engine.recordSelection(query: resultsQuery, match: match)
         if let rawURL = match.actionURL {
-            pasteboard.setString(rawURL, forType: .string)
+            copyText(rawURL)
             showToast("Copied settings URL")
         } else {
-            pasteboard.setString(match.item.path, forType: .string)
+            copyText(match.item.path)
             showToast("Copied path")
         }
     }
@@ -515,6 +534,7 @@ final class SearchViewModel: ObservableObject {
         case .external:
             isSearchingSpotlight = false
             matches = []
+            resultsQuery = ""
             selectedIndex = 0
             onSelectionChanged?(nil)
             notifyDesiredHeight()
@@ -524,6 +544,7 @@ final class SearchViewModel: ObservableObject {
             guard !trimmed.isEmpty else {
                 isSearchingSpotlight = false
                 matches = []
+                resultsQuery = ""
                 selectedIndex = 0
                 elapsedMilliseconds = 0
                 onSelectionChanged?(nil)
@@ -533,6 +554,7 @@ final class SearchViewModel: ObservableObject {
 
             isSearchingSpotlight = true
             matches = []
+            resultsQuery = ""
             selectedIndex = 0
             onSelectionChanged?(nil)
             notifyDesiredHeight()
@@ -571,6 +593,7 @@ final class SearchViewModel: ObservableObject {
                 }
 
                 self.matches = results
+                self.resultsQuery = rawQuery
                 self.selectedIndex = 0
                 self.elapsedMilliseconds = elapsedMs
                 self.isSearchingSpotlight = false
@@ -591,6 +614,7 @@ final class SearchViewModel: ObservableObject {
                     return
                 }
                 self.matches = response.matches
+                self.resultsQuery = rawQuery
                 self.selectedIndex = 0
                 self.elapsedMilliseconds = response.elapsedMilliseconds
                 self.totalIndexed = response.totalIndexed
