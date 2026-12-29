@@ -335,20 +335,22 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
     private static let exactKeywordBoost: Double = 160.0
     private static let partialKeywordBaseScore: Double = 540.0
     private static let partialKeywordBoost: Double = 80.0
-    private static let frecencyWeight: Double = 140.0
     private static let minimumPartialKeywordQueryLength: Int = 4
 
     private let catalog: any SystemSettingsCatalog
     private let database: IndexDatabase?
+    private let weights: HybridRanker.Weights
     private let lock = NSLock()
     private var cachedPanes: [SystemSettingPane]?
 
     public init(
         catalog: any SystemSettingsCatalog = MacOSSystemSettingsCatalog(),
-        database: IndexDatabase? = nil
+        database: IndexDatabase? = nil,
+        weights: HybridRanker.Weights = .default
     ) {
         self.catalog = catalog
         self.database = database
+        self.weights = weights
     }
 
     public func search(query: ParsedQuery, limit: Int) async -> [SearchMatch] {
@@ -373,7 +375,7 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
         let directPrepared = FuzzyMatcher.prepare(ParsedQuery(normalizeDisplayText(query.trimmed)))
         let normalizedPrepared = FuzzyMatcher.prepare(ParsedQuery(normalizedQuery))
 
-        let frecencyScores = (try? database?.loadFrecencyScores(queryPrefix: query.lowercase)) ?? [:]
+        let frecencySignals = (try? database?.loadFrecencySignals(queryPrefix: query.lowercase)) ?? [:]
 
         var matches: [SearchMatch] = []
         matches.reserveCapacity(min(limit, panes.count))
@@ -431,12 +433,10 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                 continue
             }
 
-            let rawFrecency = max(
-                frecencyScores[pane.settingsURL] ?? 0,
-                frecencyScores[pane.bundlePath] ?? 0
+            let frecencyScore = max(
+                HybridRanker.frecencyBoost(for: frecencySignals[pane.settingsURL] ?? .zero, weights: weights),
+                HybridRanker.frecencyBoost(for: frecencySignals[pane.bundlePath] ?? .zero, weights: weights)
             )
-            let safeFrecency = (rawFrecency.isFinite && rawFrecency > 0) ? rawFrecency : 0
-            let frecencyScore = log1p(safeFrecency) * Self.frecencyWeight
             let finalScore = chosenLexical + frecencyScore
 
             matches.append(

@@ -73,5 +73,13 @@ let package = Package(
             ],
             linkerSettings: testLinkerSettings
         ),
+        .testTarget(
+            name: "ScoutAppTests",
+            dependencies: ["ScoutApp", "ScoutCore"],
+            swiftSettings: [
+                .unsafeFlags(accelerateFlags),
+            ],
+            linkerSettings: testLinkerSettings
+        ),
     ]
 )

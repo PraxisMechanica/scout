@@ -8,6 +8,28 @@ public enum MatchSource: String, Sendable, Hashable {
     case systemSetting
 }
 
+/// Structured per-phrase and global selection memory for ranking.
+public struct FrecencySignal: Sendable, Hashable {
+    public let exactPhraseScore: Double
+    public let exactPhraseRecency: Double
+    public let prefixPhraseScore: Double
+    public let globalScore: Double
+
+    public static let zero = FrecencySignal()
+
+    public init(
+        exactPhraseScore: Double = 0,
+        exactPhraseRecency: Double = 0,
+        prefixPhraseScore: Double = 0,
+        globalScore: Double = 0
+    ) {
+        self.exactPhraseScore = exactPhraseScore
+        self.exactPhraseRecency = exactPhraseRecency
+        self.prefixPhraseScore = prefixPhraseScore
+        self.globalScore = globalScore
+    }
+}
+
 /// Character offsets in `item.name`, half-open `[lowerBound, upperBound)`.
 public struct MatchedRange: Sendable, Hashable {
     public let lowerBound: Int

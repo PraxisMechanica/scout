@@ -12,6 +12,8 @@ public final class IndexDatabase: @unchecked Sendable {
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     private static let frecencyHalfLifeSeconds: Double = 1_209_600.0
     private static let frecencyDecayRate: Double = Foundation.log(2.0) / frecencyHalfLifeSeconds
+    private static let recencyHalfLifeSeconds: Double = 604_800.0
+    private static let recencyDecayRate: Double = Foundation.log(2.0) / recencyHalfLifeSeconds
     private static let frecencyGlobalWeight: Double = 0.35
 
     private struct FrecencyEntry: Sendable {
@@ -19,8 +21,25 @@ public final class IndexDatabase: @unchecked Sendable {
         var lastUsed: Double
     }
 
+    private struct FrecencyCache: Sendable {
+        var globalByPath: [String: FrecencyEntry] = [:]
+        var byBucket: [String: [String: [String: FrecencyEntry]]] = [:]
+
+        mutating func set(_ entry: FrecencyEntry, prefix: String, itemPath: String) {
+            if prefix.isEmpty {
+                globalByPath[itemPath] = entry
+                return
+            }
+            byBucket[Self.bucketKey(for: prefix), default: [:]][prefix, default: [:]][itemPath] = entry
+        }
+
+        static func bucketKey(for prefix: String) -> String {
+            prefix.count >= 2 ? String(prefix.prefix(2)) : prefix
+        }
+    }
+
     private let lock = NSLock()
-    private let frecencyCache: OSAllocatedUnfairLock<[String: [String: FrecencyEntry]]>
+    private let frecencyCache: OSAllocatedUnfairLock<FrecencyCache>
     private var db: OpaquePointer?
 
     public init(path: String) throws {
@@ -452,97 +471,140 @@ public final class IndexDatabase: @unchecked Sendable {
 
     // MARK: - Frecency
 
-    public func recordSelection(
-        queryPrefix: String,
-        itemPath: String,
-        now: Double = Date().timeIntervalSince1970
-    ) throws {
-        let normalizedPrefix = queryPrefix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    public func recordSelection(queryPrefix: String, itemPath: String, now: Double = Date().timeIntervalSince1970) throws {
+        let normalizedPrefix = Self.normalizePrefix(queryPrefix)
+        let normalizedPath = Self.normalizeItemPath(itemPath)
+        func legacyNFD(_ s: String) -> String? {
+            guard !s.utf8.allSatisfy({ $0 < 0x80 }) else { return nil }
+            let nfd = s.decomposedStringWithCanonicalMapping
+            return nfd.utf8.elementsEqual(s.utf8) ? nil : nfd
+        }
+        let legacyNFDPrefix = legacyNFD(normalizedPrefix)
+        let legacyNFDPath = legacyNFD(normalizedPath)
 
         try withDB { db in
             let updates = try Self.withTransaction(db) { () -> [(prefix: String, entry: FrecencyEntry)] in
-                let selectStmt = try Self.prepare(
-                    db,
-                    sql: "SELECT score, last_used FROM frecency WHERE query_prefix = ?1 AND item_path = ?2;"
-                )
+                let selectStmt = try Self.prepare(db, sql: "SELECT score, last_used FROM frecency WHERE query_prefix = ?1 AND item_path = ?2;")
                 defer { sqlite3_finalize(selectStmt) }
-
-                let upsertStmt = try Self.prepare(
-                    db,
-                    sql: """
-                    INSERT INTO frecency (query_prefix, item_path, score, last_used)
-                    VALUES (?1, ?2, ?3, ?4)
-                    ON CONFLICT(query_prefix, item_path) DO UPDATE SET
-                        score = excluded.score,
-                        last_used = excluded.last_used;
-                    """
-                )
+                let upsertStmt = try Self.prepare(db, sql: "INSERT INTO frecency (query_prefix, item_path, score, last_used) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(query_prefix, item_path) DO UPDATE SET score = excluded.score, last_used = excluded.last_used;")
                 defer { sqlite3_finalize(upsertStmt) }
+                let deleteStmt = (legacyNFDPath == nil && legacyNFDPrefix == nil) ? nil : try Self.prepare(db, sql: "DELETE FROM frecency WHERE query_prefix = ?1 AND item_path = ?2;")
+                defer { if let deleteStmt { sqlite3_finalize(deleteStmt) } }
 
                 var updatedRows: [(prefix: String, entry: FrecencyEntry)] = []
-                updatedRows.reserveCapacity(normalizedPrefix.isEmpty ? 1 : 2)
-
                 if !normalizedPrefix.isEmpty {
-                    let entry = try Self.recordFrecencyRow(
-                        db: db,
-                        selectStmt: selectStmt,
-                        upsertStmt: upsertStmt,
-                        prefix: normalizedPrefix,
-                        itemPath: itemPath,
-                        now: now
-                    )
+                    let entry = try Self.recordFrecencyRow(db: db, selectStmt: selectStmt, upsertStmt: upsertStmt, deleteStmt: deleteStmt, prefix: normalizedPrefix, itemPath: normalizedPath, legacyNFDPrefix: legacyNFDPrefix, legacyNFDPath: legacyNFDPath, now: now)
                     updatedRows.append((prefix: normalizedPrefix, entry: entry))
                 }
-
-                let globalEntry = try Self.recordFrecencyRow(
-                    db: db,
-                    selectStmt: selectStmt,
-                    upsertStmt: upsertStmt,
-                    prefix: "",
-                    itemPath: itemPath,
-                    now: now
-                )
+                let globalEntry = try Self.recordFrecencyRow(db: db, selectStmt: selectStmt, upsertStmt: upsertStmt, deleteStmt: deleteStmt, prefix: "", itemPath: normalizedPath, legacyNFDPrefix: nil, legacyNFDPath: legacyNFDPath, now: now)
                 updatedRows.append((prefix: "", entry: globalEntry))
                 return updatedRows
             }
-
             frecencyCache.withLock { cache in
-                for update in updates {
-                    var bucket = cache[update.prefix] ?? [:]
-                    bucket[itemPath] = update.entry
-                    cache[update.prefix] = bucket
-                }
+                for update in updates { cache.set(update.entry, prefix: update.prefix, itemPath: normalizedPath) }
             }
         }
     }
 
-    public func loadFrecencyScores(
-        queryPrefix: String,
-        now: Double = Date().timeIntervalSince1970
-    ) throws -> [String: Double] {
-        let normalizedPrefix = queryPrefix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-
-        return frecencyCache.withLock { cache in
-            var scores: [String: Double] = [:]
-            if let globalBucket = cache[""] {
-                scores.reserveCapacity(globalBucket.count)
-                for (path, entry) in globalBucket {
-                    let age = max(0.0, now - entry.lastUsed)
-                    scores[path] =
-                        entry.score
-                        * Foundation.exp(-Self.frecencyDecayRate * age)
-                        * Self.frecencyGlobalWeight
-                }
-            }
-            if !normalizedPrefix.isEmpty, let prefixBucket = cache[normalizedPrefix] {
-                for (path, entry) in prefixBucket {
-                    let age = max(0.0, now - entry.lastUsed)
-                    let contribution = entry.score * Foundation.exp(-Self.frecencyDecayRate * age)
-                    scores[path, default: 0.0] += contribution
-                }
-            }
-            return scores
+    public func loadFrecencyScores(queryPrefix: String, now: Double = Date().timeIntervalSince1970) throws -> [String: Double] {
+        let normalizedPrefix = Self.normalizePrefix(queryPrefix)
+        let bucketKey = FrecencyCache.bucketKey(for: normalizedPrefix)
+        let (global, exact) = frecencyCache.withLock { cache in
+            (cache.globalByPath, normalizedPrefix.isEmpty ? nil : cache.byBucket[bucketKey]?[normalizedPrefix])
         }
+        var scores: [String: Double] = [:]
+        scores.reserveCapacity(global.count)
+        for (path, entry) in global { scores[path] = Self.decayedScore(entry, now: now) * Self.frecencyGlobalWeight }
+        if let exact { for (path, entry) in exact { scores[path, default: 0.0] += Self.decayedScore(entry, now: now) } }
+        return scores
+    }
+
+    public func loadFrecencySignals(
+        queryPrefix: String,
+        candidatePaths: Set<String>? = nil,
+        topGlobalLimit: Int? = nil,
+        now: Double = Date().timeIntervalSince1970
+    ) throws -> [String: FrecencySignal] {
+        let normalizedPrefix = Self.normalizePrefix(queryPrefix)
+        let bucketKey = FrecencyCache.bucketKey(for: normalizedPrefix)
+        let (global, bucket) = frecencyCache.withLock { cache in
+            (cache.globalByPath, normalizedPrefix.isEmpty ? nil : cache.byBucket[bucketKey])
+        }
+        let exact = normalizedPrefix.isEmpty ? nil : bucket?[normalizedPrefix]
+
+        var result: [String: FrecencySignal] = [:]
+        func setGlobal(_ path: String, _ entry: FrecencyEntry) {
+            let d = Self.decayedScore(entry, now: now)
+            guard d > 0 else { return }
+            let s = result[path] ?? .zero
+            result[path] = FrecencySignal(exactPhraseScore: s.exactPhraseScore, exactPhraseRecency: s.exactPhraseRecency, prefixPhraseScore: s.prefixPhraseScore, globalScore: d)
+        }
+
+        if let exact {
+            let ranked = exact.sorted { $0.value.lastUsed != $1.value.lastUsed ? $0.value.lastUsed > $1.value.lastUsed : ($0.value.score != $1.value.score ? $0.value.score > $1.value.score : $0.key < $1.key) }
+            for (rank, (path, entry)) in ranked.enumerated() {
+                let age = max(0.0, now - entry.lastUsed)
+                let exactScore = entry.score * Foundation.exp(-Self.frecencyDecayRate * age)
+                let exactRecency = Foundation.exp(-Self.recencyDecayRate * age) / Double(rank + 1)
+                if exactScore > 0 || exactRecency > 0 {
+                    result[path] = FrecencySignal(exactPhraseScore: exactScore, exactPhraseRecency: exactRecency, prefixPhraseScore: 0, globalScore: 0)
+                }
+            }
+        }
+        if let bucket {
+            for (key, entries) in bucket where key.count > normalizedPrefix.count && key.hasPrefix(normalizedPrefix) {
+                for (path, entry) in entries {
+                    let decayed = Self.decayedScore(entry, now: now)
+                    guard decayed > 0 else { continue }
+                    let s = result[path] ?? .zero
+                    if decayed > s.prefixPhraseScore {
+                        result[path] = FrecencySignal(exactPhraseScore: s.exactPhraseScore, exactPhraseRecency: s.exactPhraseRecency, prefixPhraseScore: decayed, globalScore: s.globalScore)
+                    }
+                }
+            }
+        }
+        if let candidatePaths {
+            for path in candidatePaths { if let entry = global[path] { setGlobal(path, entry) } }
+            for (path, s) in result where s.globalScore == 0 { if let entry = global[path] { setGlobal(path, entry) } }
+        } else if let cap = topGlobalLimit, cap > 0, global.count > cap {
+            var top: [(path: String, score: Double)] = []
+            top.reserveCapacity(cap)
+            var minIdx = 0; var minScore = Double.infinity
+            for (path, entry) in global {
+                let decayed = Self.decayedScore(entry, now: now)
+                guard decayed > 0 else { continue }
+                if top.count < cap {
+                    if decayed < minScore { minScore = decayed; minIdx = top.count }
+                    top.append((path, decayed))
+                } else if decayed > minScore {
+                    top[minIdx] = (path, decayed)
+                    minScore = top[0].score; minIdx = 0
+                    for i in 1..<cap where top[i].score < minScore { minScore = top[i].score; minIdx = i }
+                }
+            }
+            for item in top {
+                let s = result[item.path] ?? .zero
+                result[item.path] = FrecencySignal(exactPhraseScore: s.exactPhraseScore, exactPhraseRecency: s.exactPhraseRecency, prefixPhraseScore: s.prefixPhraseScore, globalScore: item.score)
+            }
+        } else {
+            for (path, entry) in global { setGlobal(path, entry) }
+        }
+        return result
+    }
+
+    private static func normalizePrefix(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .precomposedStringWithCanonicalMapping
+    }
+
+    private static func normalizeItemPath(_ raw: String) -> String {
+        raw.precomposedStringWithCanonicalMapping
+    }
+
+    @inline(__always)
+    private static func decayedScore(_ entry: FrecencyEntry, now: Double) -> Double {
+        entry.score * Foundation.exp(-frecencyDecayRate * max(0.0, now - entry.lastUsed))
     }
 
     // MARK: - Private Helpers
@@ -728,24 +790,22 @@ public final class IndexDatabase: @unchecked Sendable {
         return saved
     }
 
-    private static func loadFrecencyCache(_ db: OpaquePointer) throws -> [String: [String: FrecencyEntry]] {
+    private static func loadFrecencyCache(_ db: OpaquePointer) throws -> FrecencyCache {
         let stmt = try prepare(
             db,
             sql: "SELECT query_prefix, item_path, score, last_used FROM frecency;"
         )
         defer { sqlite3_finalize(stmt) }
 
-        var cache: [String: [String: FrecencyEntry]] = [:]
+        var cache = FrecencyCache()
         while true {
             let rc = sqlite3_step(stmt)
             if rc == SQLITE_ROW {
-                let prefix = readText(stmt, column: 0)
-                let itemPath = readText(stmt, column: 1)
+                let prefix = normalizePrefix(readText(stmt, column: 0))
+                let itemPath = normalizeItemPath(readText(stmt, column: 1))
                 let score = sqlite3_column_double(stmt, 2)
                 let lastUsed = sqlite3_column_double(stmt, 3)
-                var bucket = cache[prefix] ?? [:]
-                bucket[itemPath] = FrecencyEntry(score: score, lastUsed: lastUsed)
-                cache[prefix] = bucket
+                cache.set(FrecencyEntry(score: score, lastUsed: lastUsed), prefix: prefix, itemPath: itemPath)
             } else if rc == SQLITE_DONE {
                 break
             } else {
@@ -758,46 +818,39 @@ public final class IndexDatabase: @unchecked Sendable {
     }
 
     private static func recordFrecencyRow(
-        db: OpaquePointer,
-        selectStmt: OpaquePointer,
-        upsertStmt: OpaquePointer,
-        prefix: String,
-        itemPath: String,
-        now: Double
+        db: OpaquePointer, selectStmt: OpaquePointer, upsertStmt: OpaquePointer, deleteStmt: OpaquePointer?,
+        prefix: String, itemPath: String, legacyNFDPrefix: String?, legacyNFDPath: String?, now: Double
     ) throws -> FrecencyEntry {
-        sqlite3_reset(selectStmt)
-        sqlite3_clear_bindings(selectStmt)
-        try bindText(selectStmt, index: 1, value: prefix, db: db)
-        try bindText(selectStmt, index: 2, value: itemPath, db: db)
-
-        let selectRC = sqlite3_step(selectStmt)
-        let newScore: Double
-        if selectRC == SQLITE_ROW {
-            let oldScore = sqlite3_column_double(selectStmt, 0)
-            let lastUsed = sqlite3_column_double(selectStmt, 1)
-            let age = max(0.0, now - lastUsed)
-            newScore = oldScore * Foundation.exp(-frecencyDecayRate * age) + 1.0
-        } else if selectRC == SQLITE_DONE {
-            newScore = 1.0
-        } else {
-            throw IndexDatabaseError.executeFailed(
-                "Failed to read frecency for '\(itemPath)': \(lastError(db))"
-            )
+        func step(_ stmt: OpaquePointer, _ p: String, _ path: String) throws -> Int32 {
+            sqlite3_reset(stmt); sqlite3_clear_bindings(stmt)
+            try bindText(stmt, index: 1, value: p, db: db)
+            try bindText(stmt, index: 2, value: path, db: db)
+            return sqlite3_step(stmt)
         }
-
-        sqlite3_reset(upsertStmt)
-        sqlite3_clear_bindings(upsertStmt)
+        var newScore = 1.0
+        for p in (legacyNFDPrefix.map { [prefix, $0] } ?? [prefix]) {
+            for path in (legacyNFDPath.map { [itemPath, $0] } ?? [itemPath]) {
+                let rc = try step(selectStmt, p, path)
+                if rc == SQLITE_ROW {
+                    newScore += sqlite3_column_double(selectStmt, 0) * Foundation.exp(-frecencyDecayRate * max(0.0, now - sqlite3_column_double(selectStmt, 1)))
+                    if let deleteStmt, !(p.utf8.elementsEqual(prefix.utf8) && path.utf8.elementsEqual(itemPath.utf8)) {
+                        guard try step(deleteStmt, p, path) == SQLITE_DONE else {
+                            throw IndexDatabaseError.executeFailed("Failed to delete legacy frecency for '\(path)': \(lastError(db))")
+                        }
+                    }
+                } else if rc != SQLITE_DONE {
+                    throw IndexDatabaseError.executeFailed("Failed to read frecency for '\(path)': \(lastError(db))")
+                }
+            }
+        }
+        sqlite3_reset(upsertStmt); sqlite3_clear_bindings(upsertStmt)
         try bindText(upsertStmt, index: 1, value: prefix, db: db)
         try bindText(upsertStmt, index: 2, value: itemPath, db: db)
         try bindDouble(upsertStmt, index: 3, value: newScore, db: db)
         try bindDouble(upsertStmt, index: 4, value: now, db: db)
-
         guard sqlite3_step(upsertStmt) == SQLITE_DONE else {
-            throw IndexDatabaseError.executeFailed(
-                "Failed to update frecency for '\(itemPath)': \(lastError(db))"
-            )
+            throw IndexDatabaseError.executeFailed("Failed to update frecency for '\(itemPath)': \(lastError(db))")
         }
-
         return FrecencyEntry(score: newScore, lastUsed: now)
     }
 

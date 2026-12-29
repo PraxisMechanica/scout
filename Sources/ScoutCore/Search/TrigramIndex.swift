@@ -344,6 +344,24 @@ public final class TrigramIndex: @unchecked Sendable {
         }
     }
 
+    public func items(forPaths paths: [String]) -> [String: IndexedItem] {
+        guard !paths.isEmpty else { return [:] }
+        return lock.withLock { state in
+            var result: [String: IndexedItem] = [:]
+            result.reserveCapacity(paths.count)
+            for path in paths {
+                guard let slot = state.pathToSlot[path],
+                      slot >= 0,
+                      let idx = Int(exactly: slot),
+                      idx < state.items.count,
+                      let item = state.items[idx]
+                else { continue }
+                result[path] = item
+            }
+            return result
+        }
+    }
+
     public func allActiveItems() -> [IndexedItem] {
         lock.withLock { state in
             var result: [IndexedItem] = []
