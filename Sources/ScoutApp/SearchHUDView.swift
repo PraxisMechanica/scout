@@ -439,7 +439,10 @@ struct SearchHUDView: View {
                 let formattedMs = String(format: "%.1f ms", viewModel.elapsedMilliseconds)
                 let count = viewModel.matches.count
                 let hitLabel = count == 1 ? "1 hit" : "\(count) hits"
-                return "\(hitLabel) · \(formattedMs) · mds"
+                let isSettingsOnly = !viewModel.matches.isEmpty
+                    && viewModel.matches.allSatisfy { $0.matchSource == .systemSetting }
+                let sourceLabel = isSettingsOnly ? "settings" : "mds"
+                return "\(hitLabel) · \(formattedMs) · \(sourceLabel)"
             }
             return "mds"
         }

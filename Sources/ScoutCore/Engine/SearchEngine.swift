@@ -226,11 +226,11 @@ public final class SearchEngine: @unchecked Sendable {
             if nonEmptySources.isEmpty {
                 matches = []
             } else if nonEmptySources.count == 1 {
-                let single = nonEmptySources[0]
-                let filtered = query.kindFilter.map { filter in
-                    single.filter { $0.item.kind == filter }
-                } ?? single
-                matches = Array(filtered.prefix(max(0, limit)))
+                matches = HybridRanker.deduplicatePreservingOrder(
+                    nonEmptySources[0],
+                    limit: limit,
+                    kindFilter: query.kindFilter
+                )
             } else {
                 matches = HybridRanker.merge(
                     sourceMatches: sourceResults,
@@ -267,9 +267,12 @@ public final class SearchEngine: @unchecked Sendable {
     }
 
     func recordSelection(query: String, match: SearchMatch, now: Double) {
+        let key = match.matchSource == .systemSetting
+            ? match.id
+            : (match.actionURL ?? match.item.path)
         try? database.recordSelection(
             queryPrefix: ParsedQuery(query).lowercase,
-            itemPath: match.actionURL ?? match.item.path,
+            itemPath: key,
             now: now
         )
     }

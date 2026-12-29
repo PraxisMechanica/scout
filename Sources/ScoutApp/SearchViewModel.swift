@@ -134,7 +134,11 @@ final class SearchViewModel: ObservableObject {
         self.hotkeyState = hotkeyCoordinator.state
         self.iconCache = iconCache ?? IconCache()
         self.spotlightSource = spotlightSource
-        self.systemSettingsSource = systemSettingsSource ?? engine.systemSettingsSource
+        if engine.config.enableSystemSettings {
+            self.systemSettingsSource = systemSettingsSource ?? engine.systemSettingsSource
+        } else {
+            self.systemSettingsSource = nil
+        }
         self.openURL = openURL
         self.revealURLs = revealURLs
         self.copyText = copyText

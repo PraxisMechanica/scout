@@ -105,9 +105,9 @@ struct SystemSettingsSearchSourceTests {
 
     // MARK: - Live 49-pane MacOSSystemSettingsCatalog tests (H6, M4, M6, M7)
 
-    @Test("H6 live catalog: privacy ranks Privacy & Security #1 and real file #2 above incidental panes")
+    @Test("H6/M5 live catalog: privacy ranks Privacy & Security #1, real file #2, and caps incidental boosts even after 7 Spotlight selections")
     func liveCatalogPrivacyRanksFileAboveIncidentalPanes() async throws {
-        let liveCatalog = MacOSSystemSettingsCatalog(isPortableMac: true)
+        let liveCatalog = MacOSSystemSettingsCatalog(isPortableMac: true, preferredLanguages: ["en"])
         let items = [
             IndexedItem(
                 path: "/Users/test/Documents/privacy-and-operational-controls.md",
@@ -117,26 +117,74 @@ struct SystemSettingsSearchSourceTests {
         ]
         let engine = try Self.makeEngine(items: items, enableVectorSearch: true, catalog: liveCatalog)
 
-        let response = await engine.search("privacy", limit: 20)
+        let response = await engine.search("privacy", limit: 30)
         let names = response.matches.map(\.item.name)
-        #expect(names.count >= 2)
+        #expect(names.count >= 5)
         #expect(names[0] == "Privacy & Security")
         #expect(response.matches[0].matchSource == .systemSetting)
         #expect(names[1] == "privacy-and-operational-controls.md")
         #expect(response.matches[1].matchSource == .filename)
 
         let fileRank = try #require(names.firstIndex(of: "privacy-and-operational-controls.md"))
-        for incidental in ["Wallpaper", "Game Center", "Screen Time", "Spotlight"] {
-            if let incidentalRank = names.firstIndex(of: incidental) {
-                #expect(fileRank < incidentalRank)
-                #expect(response.matches[incidentalRank].score <= 440.0)
-            }
+        let expectedIncidentals = ["Wallpaper", "Spotlight", "Screen Time"]
+        for incidental in expectedIncidentals {
+            let incidentalRank = try #require(names.firstIndex(of: incidental))
+            #expect(fileRank < incidentalRank)
+            #expect(response.matches[incidentalRank].score <= 440.0)
         }
+        if let gameCenterRank = names.firstIndex(of: "Game Center") {
+            #expect(fileRank < gameCenterRank)
+            #expect(response.matches[gameCenterRank].score <= 440.0)
+        }
+
+        // Record 7 unrelated selections of Spotlight and confirm its incidental "privacy"
+        // hit stays strictly below privacy-and-operational-controls.md.
+        let spotlightTop = try #require((await engine.search("spotlight", limit: 5)).matches.first)
+        #expect(spotlightTop.item.name == "Spotlight")
+        for _ in 0..<7 {
+            engine.recordSelection(query: "spotlight", match: spotlightTop)
+        }
+
+        let afterBoost = await engine.search("privacy", limit: 30)
+        let afterNames = afterBoost.matches.map(\.item.name)
+        #expect(afterNames[0] == "Privacy & Security")
+        let afterFileRank = try #require(afterNames.firstIndex(of: "privacy-and-operational-controls.md"))
+        let afterSpotlightRank = try #require(afterNames.firstIndex(of: "Spotlight"))
+        #expect(afterFileRank < afterSpotlightRank)
+        #expect(afterBoost.matches[afterSpotlightRank].frecencyScore <= 60.0)
     }
 
-    @Test("H6 live catalog: security, dark, bluetooth, and cal rank the right primary destination #1")
+    @Test("H6 live catalog: security beats competing SECURITY.md and security_policy.pdf with vectors enabled")
+    func liveCatalogSecurityBeatsCompetingFiles() async throws {
+        let liveCatalog = MacOSSystemSettingsCatalog(isPortableMac: true, preferredLanguages: ["en"])
+        let items = [
+            IndexedItem(
+                path: "/Users/test/Code/repo/SECURITY.md",
+                name: "SECURITY.md",
+                kind: .file
+            ),
+            IndexedItem(
+                path: "/Users/test/Documents/security_policy.pdf",
+                name: "security_policy.pdf",
+                kind: .file
+            ),
+        ]
+        let engine = try Self.makeEngine(items: items, enableVectorSearch: true, catalog: liveCatalog)
+
+        let response = await engine.search("security", limit: 15)
+        let top = try #require(response.matches.first)
+        #expect(top.matchSource == .systemSetting)
+        #expect(top.item.name == "Privacy & Security")
+        #expect(top.score >= 1000.0)
+        let securityMD = try #require(response.matches.first { $0.item.name == "SECURITY.md" })
+        #expect(top.score > securityMD.score)
+        let policyPDF = try #require(response.matches.first { $0.item.name == "security_policy.pdf" })
+        #expect(top.score > policyPDF.score)
+    }
+
+    @Test("H6 live catalog: dark, bluetooth, and cal rank the right primary destination #1")
     func liveCatalogCoreQueriesRankCorrectly() async throws {
-        let liveCatalog = MacOSSystemSettingsCatalog(isPortableMac: true)
+        let liveCatalog = MacOSSystemSettingsCatalog(isPortableMac: true, preferredLanguages: ["en"])
         let items = [
             IndexedItem(
                 path: "/System/Applications/Utilities/Bluetooth File Exchange.app",
@@ -155,10 +203,6 @@ struct SystemSettingsSearchSourceTests {
             ),
         ]
         let engine = try Self.makeEngine(items: items, enableVectorSearch: true, catalog: liveCatalog)
-
-        let securityTop = try #require((await engine.search("security", limit: 10)).matches.first)
-        #expect(securityTop.matchSource == .systemSetting)
-        #expect(securityTop.item.name == "Privacy & Security")
 
         let darkTop = try #require((await engine.search("dark", limit: 10)).matches.first)
         #expect(darkTop.matchSource == .systemSetting)
@@ -180,9 +224,9 @@ struct SystemSettingsSearchSourceTests {
         #expect(!camMatches.contains { $0.item.name == "Classroom" })
     }
 
-    @Test("M4 live catalog: full disk access deep-links to Privacy_AllFiles with distinct identity")
+    @Test("M4 live catalog: sub-pane destinations resolve to exact Privacy anchors")
     func liveCatalogFullDiskAccessDeepLink() async throws {
-        let liveCatalog = MacOSSystemSettingsCatalog(isPortableMac: true)
+        let liveCatalog = MacOSSystemSettingsCatalog(isPortableMac: true, preferredLanguages: ["en"])
         let engine = try Self.makeEngine(enableVectorSearch: true, catalog: liveCatalog)
 
         let fdaTop = try #require((await engine.search("full disk access", limit: 10)).matches.first)
@@ -191,11 +235,25 @@ struct SystemSettingsSearchSourceTests {
         #expect(fdaTop.snippet == "Full Disk Access")
         #expect(fdaTop.actionURL == "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
         #expect(fdaTop.id == "setting:com.apple.settings.PrivacySecurity.extension:Privacy_AllFiles")
+
+        let screenRecTop = try #require((await engine.search("settings:privacy screen recording", limit: 10)).matches.first)
+        #expect(screenRecTop.item.name == "Privacy & Security")
+        #expect(screenRecTop.actionURL == "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+        #expect(screenRecTop.id == "setting:com.apple.settings.PrivacySecurity.extension:Privacy_ScreenCapture")
+
+        let locSvcTop = try #require((await engine.search("settings:privacy location services", limit: 10)).matches.first)
+        #expect(locSvcTop.item.name == "Privacy & Security")
+        #expect(locSvcTop.actionURL == "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices")
+        #expect(locSvcTop.id == "setting:com.apple.settings.PrivacySecurity.extension:Privacy_LocationServices")
     }
 
-    @Test("M5: sub-pane selection history does not hijack unrelated parent or sibling queries")
+    @Test("M5: sub-pane selection history is isolated by match.id and parses array legacyBundleIdentifier")
     func subPaneFrecencyIsScopedToSubPane() async throws {
-        let liveCatalog = MacOSSystemSettingsCatalog(isPortableMac: true)
+        let liveCatalog = MacOSSystemSettingsCatalog(isPortableMac: true, preferredLanguages: ["en"])
+        let panes = liveCatalog.loadPanes()
+        let batteryPane = try #require(panes.first { $0.bundleID == "com.apple.Battery-Settings.extension" })
+        #expect(batteryPane.legacyBundleID == "com.apple.preference.battery")
+
         let engine = try Self.makeEngine(catalog: liveCatalog)
 
         let fda = try #require((await engine.search("full disk access", limit: 5)).matches.first)
@@ -210,12 +268,41 @@ struct SystemSettingsSearchSourceTests {
         #expect(privacy.item.name == "Privacy & Security")
         #expect(privacy.id == "setting:com.apple.settings.PrivacySecurity.extension")
         #expect(privacy.frecencyScore == 0)
+
+        // Selecting Battery Health must give 0 boost to Battery and Low Power Mode.
+        let batteryHealth = try #require((await engine.search("battery health", limit: 5)).matches.first)
+        #expect(batteryHealth.id == "setting:com.apple.Battery-Settings.extension:batteryhealth")
+        engine.recordSelection(query: "battery health", match: batteryHealth)
+
+        let batteryHealthAfter = try #require((await engine.search("battery health", limit: 5)).matches.first)
+        #expect(batteryHealthAfter.frecencyScore > 0)
+
+        let batteryAfter = try #require((await engine.search("battery", limit: 5)).matches.first)
+        #expect(batteryAfter.id == "setting:com.apple.Battery-Settings.extension")
+        #expect(batteryAfter.frecencyScore == 0)
+
+        let lowPowerAfter = try #require((await engine.search("low power mode", limit: 5)).matches.first)
+        #expect(lowPowerAfter.id == "setting:com.apple.Battery-Settings.extension:currentSource")
+        #expect(lowPowerAfter.frecencyScore == 0)
     }
 
-    @Test("M6 live catalog: compound Settings queries match and filesystem path tokens never leak")
+    @Test("M6 live catalog: short technical aliases and compound Settings queries resolve accurately with no path leaks")
     func liveCatalogCompoundQueriesAndNoPathLeaks() async throws {
-        let liveCatalog = MacOSSystemSettingsCatalog(isPortableMac: true)
+        let liveCatalog = MacOSSystemSettingsCatalog(isPortableMac: true, preferredLanguages: ["en"])
         let engine = try Self.makeEngine(catalog: liveCatalog)
+
+        let dnsTop = try #require((await engine.search("settings:dns", limit: 10)).matches.first)
+        #expect(dnsTop.item.name == "Network")
+
+        let ipTop = try #require((await engine.search("settings:ip", limit: 10)).matches.first)
+        #expect(ipTop.item.name == "Network")
+
+        let tzTop = try #require((await engine.search("settings:timezone", limit: 10)).matches.first)
+        #expect(tzTop.item.name == "Date & Time")
+        #expect(tzTop.actionURL == "x-apple.systempreferences:com.apple.preference.datetime?TimeZonePref")
+
+        let permTop = try #require((await engine.search("settings:permissions", limit: 10)).matches.first)
+        #expect(permTop.item.name == "Privacy & Security")
 
         let privacyCam = await engine.search("settings:privacy camera", limit: 10)
         let privacyCamTop = try #require(privacyCam.matches.first)
@@ -234,10 +321,22 @@ struct SystemSettingsSearchSourceTests {
         #expect(libSound.matches.isEmpty)
     }
 
-    @Test("M7 live catalog: isPortableMac filters desktopOnly and portableOnly searchTerms entries")
+    @Test("M7 live catalog: German preferredLanguages resolves localized searchTerms and display name")
+    func liveCatalogGermanLocalization() async throws {
+        let germanCatalog = MacOSSystemSettingsCatalog(isPortableMac: true, preferredLanguages: ["de"])
+        let engine = try Self.makeEngine(catalog: germanCatalog)
+
+        let match = try #require((await engine.search("Vollzugriff auf die Festplatte", limit: 10)).matches.first)
+        #expect(match.matchSource == .systemSetting)
+        #expect(match.item.name == "Datenschutz & Sicherheit")
+        #expect(match.actionURL == "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+        #expect(match.id == "setting:com.apple.settings.PrivacySecurity.extension:Privacy_AllFiles")
+    }
+
+    @Test("M7 live catalog: isPortableMac filters entry-level and group-level desktopOnly/portableOnly entries")
     func liveCatalogHardwareFiltering() async throws {
-        let portableCatalog = MacOSSystemSettingsCatalog(isPortableMac: true)
-        let desktopCatalog = MacOSSystemSettingsCatalog(isPortableMac: false)
+        let portableCatalog = MacOSSystemSettingsCatalog(isPortableMac: true, preferredLanguages: ["en"])
+        let desktopCatalog = MacOSSystemSettingsCatalog(isPortableMac: false, preferredLanguages: ["en"])
 
         let portablePanes = portableCatalog.loadPanes()
         let desktopPanes = desktopCatalog.loadPanes()
@@ -252,12 +351,59 @@ struct SystemSettingsSearchSourceTests {
         #expect(portableCC.subPanes.contains { $0.isPortableOnly })
         #expect(!desktopCC.subPanes.contains { $0.isPortableOnly })
 
+        // Group-level portableOnly inheritance on Trackpad's trackpadTab group.
+        let portableTrackpad = try #require(portablePanes.first { $0.bundleID == "com.apple.Trackpad-Settings.extension" })
+        let desktopTrackpad = try #require(desktopPanes.first { $0.bundleID == "com.apple.Trackpad-Settings.extension" })
+        #expect(portableTrackpad.subPanes.contains { $0.groupID == "trackpadTab" })
+        #expect(!desktopTrackpad.subPanes.contains { $0.groupID == "trackpadTab" })
+        #expect(portableTrackpad.subPanes.contains { $0.title.localizedCaseInsensitiveContains("force click") })
+        #expect(!desktopTrackpad.subPanes.contains { $0.title.localizedCaseInsensitiveContains("force click") })
+
         let portableEngine = try Self.makeEngine(catalog: portableCatalog)
         let desktopEngine = try Self.makeEngine(catalog: desktopCatalog)
         let portableUPS = await portableEngine.search("settings:ups", limit: 10)
         let desktopUPS = await desktopEngine.search("settings:ups", limit: 10)
         #expect(!portableUPS.matches.contains { $0.item.name == "Battery" })
         #expect(desktopUPS.matches.contains { $0.item.name == "Battery" })
+
+        let portableForce = await portableEngine.search("settings:force click", limit: 10)
+        let desktopForce = await desktopEngine.search("settings:force click", limit: 10)
+        #expect(portableForce.matches.contains { $0.item.name == "Trackpad" })
+        #expect(!desktopForce.matches.contains { $0.item.name == "Trackpad" })
+    }
+
+    @Test("Low: single-source SearchEngine path deduplicates duplicate content matches while preserving order")
+    func singleSourceDeduplicatesPreservingOrder() async throws {
+        struct DuplicateContentSource: SearchSource {
+            let sourceID = "dup-content"
+            func search(query: ParsedQuery, limit: Int) async -> [SearchMatch] {
+                let item = IndexedItem(id: 1, path: "/Users/test/notes.md", name: "notes.md", kind: .file)
+                return [
+                    SearchMatch(
+                        id: "dup-1",
+                        item: item,
+                        score: 10,
+                        lexicalScore: 10,
+                        snippet: "same snippet",
+                        matchSource: .fileContent
+                    ),
+                    SearchMatch(
+                        id: "dup-2",
+                        item: item,
+                        score: 20,
+                        lexicalScore: 20,
+                        snippet: "same snippet",
+                        matchSource: .fileContent
+                    ),
+                ]
+            }
+        }
+
+        let engine = try Self.makeEngine(enableSystemSettings: false)
+        engine.registerSource(DuplicateContentSource())
+        let response = await engine.search("notes", limit: 10)
+        #expect(response.matches.count == 1)
+        #expect(response.matches.first?.score == 20)
     }
 
     // MARK: - Static catalog unit tests

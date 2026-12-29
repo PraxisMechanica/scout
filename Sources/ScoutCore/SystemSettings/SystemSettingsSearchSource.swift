@@ -273,6 +273,7 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
 
     public static let primarySynonymsByBundleID: [String: [String]] = [
         "com.apple.Appearance-Settings.extension": ["dark", "dark mode", "light mode", "theme"],
+        "com.apple.settings.PrivacySecurity.extension": ["permissions", "permission"],
     ]
 
     public static let supplementalSubPanesByBundleID: [String: [SystemSettingSubPane]] = [
@@ -282,6 +283,20 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
                 title: "Full Disk Access",
                 indexTerms: ["full disk access", "fda"],
                 anchorURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+            ),
+            SystemSettingSubPane(
+                groupID: "Privacy_ScreenCapture",
+                title: "Screen Recording",
+                indexTerms: ["screen recording", "screen capture"],
+                anchorURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+            ),
+        ],
+        "com.apple.Date-Time-Settings.extension": [
+            SystemSettingSubPane(
+                groupID: "TimeZonePref",
+                title: "Time Zone",
+                indexTerms: ["timezone", "time zone"],
+                anchorURL: "x-apple.systempreferences:com.apple.preference.datetime?TimeZonePref"
             ),
         ],
         "com.apple.Displays-Settings.extension": [
@@ -296,13 +311,16 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
 
     public let extensionsDirectory: String
     public let isPortableMac: Bool
+    public let preferredLanguages: [String]?
 
     public init(
         extensionsDirectory: String = Self.defaultExtensionsDirectory,
-        isPortableMac: Bool = Self.detectIsPortableMac()
+        isPortableMac: Bool = Self.detectIsPortableMac(),
+        preferredLanguages: [String]? = nil
     ) {
         self.extensionsDirectory = extensionsDirectory
         self.isPortableMac = isPortableMac
+        self.preferredLanguages = preferredLanguages
     }
 
     public static func detectIsPortableMac() -> Bool {
@@ -375,26 +393,36 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
             }
 
             let bundle = Bundle(url: url)
-            let isEnglish = Self.isEnglishLocalization(bundle: bundle)
+            let languages = preferredLanguages ?? Locale.preferredLanguages
+            let selectedLocalization = bundle.flatMap {
+                Bundle.preferredLocalizations(
+                    from: $0.localizations,
+                    forPreferences: languages
+                ).first
+            }
+            let isEnglish = Self.isEnglishLocalization(selectedLocalization)
             let displayName = Self.resolveDisplayName(
                 bundleID: bundleID,
                 bundle: bundle,
                 bundleURL: url,
-                infoDict: dict
+                infoDict: dict,
+                localization: selectedLocalization,
+                isEnglish: isEnglish
             )
             guard !displayName.isEmpty else {
                 continue
             }
 
-            let rawLegacy = (settingsAttrs?["legacyBundleIdentifier"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let legacyBundleID = (rawLegacy?.isEmpty == false) ? rawLegacy : nil
+            let legacyBundleID = Self.parseLegacyBundleID(
+                from: settingsAttrs?["legacyBundleIdentifier"]
+            )
 
             let searchTermsFileName = settingsAttrs?["searchTermsFileName"] as? String
             var subPanes = Self.loadSubPanes(
                 bundle: bundle,
                 fileName: searchTermsFileName,
                 legacyBundleID: legacyBundleID,
+                localization: selectedLocalization,
                 isPortableMac: isPortableMac
             )
             var primarySynonyms: [String] = []
@@ -427,21 +455,100 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
         return panes
     }
 
-    private static func isEnglishLocalization(bundle: Bundle?) -> Bool {
-        guard let preferred = bundle?.preferredLocalizations.first?.lowercased() else {
+    private static func isEnglishLocalization(_ localization: String?) -> Bool {
+        guard let preferred = localization?.lowercased() else {
             return true
         }
         return preferred == "en" || preferred.hasPrefix("en-") || preferred.hasPrefix("en_")
+    }
+
+    private static func parseLegacyBundleID(from raw: Any?) -> String? {
+        if let string = raw as? String {
+            let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if let array = raw as? [String] {
+            for entry in array {
+                let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return trimmed
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func localizedInfoPlistName(
+        bundle: Bundle?,
+        localization: String?
+    ) -> String? {
+        guard let bundle, let localization, !localization.isEmpty else {
+            return nil
+        }
+
+        var locCandidates = [localization]
+        let normalizedLoc = localization.replacingOccurrences(of: "_", with: "-")
+        if let base = normalizedLoc.split(separator: "-").first.map(String.init),
+           base != localization
+        {
+            locCandidates.append(base)
+        }
+
+        for loc in locCandidates {
+            if let stringsURL = bundle.url(
+                forResource: "InfoPlist",
+                withExtension: "strings",
+                subdirectory: nil,
+                localization: loc
+            ),
+               let dict = NSDictionary(contentsOf: stringsURL) as? [String: Any]
+            {
+                if let value = (dict["CFBundleDisplayName"] as? String) ?? (dict["CFBundleName"] as? String) {
+                    let normalized = normalizeDisplayText(value)
+                    if !normalized.isEmpty {
+                        return normalized
+                    }
+                }
+            }
+        }
+
+        if let loctableURL = bundle.url(forResource: "InfoPlist", withExtension: "loctable"),
+           let data = try? Data(contentsOf: loctableURL),
+           let plist = try? PropertyListSerialization.propertyList(
+               from: data,
+               options: [],
+               format: nil
+           ) as? [String: Any]
+        {
+            for loc in locCandidates {
+                if let locDict = plist[loc] as? [String: Any],
+                   let value = (locDict["CFBundleDisplayName"] as? String) ?? (locDict["CFBundleName"] as? String)
+                {
+                    let normalized = normalizeDisplayText(value)
+                    if !normalized.isEmpty {
+                        return normalized
+                    }
+                }
+            }
+        }
+
+        return nil
     }
 
     private static func resolveDisplayName(
         bundleID: String,
         bundle: Bundle?,
         bundleURL: URL,
-        infoDict: [String: Any]
+        infoDict: [String: Any],
+        localization: String?,
+        isEnglish: Bool
     ) -> String {
-        if let override = displayNameOverrides[bundleID] {
+        if isEnglish, let override = displayNameOverrides[bundleID] {
             return override
+        }
+
+        if let localizedName = localizedInfoPlistName(bundle: bundle, localization: localization) {
+            return localizedName
         }
 
         let localized = bundle?.localizedInfoDictionary
@@ -467,6 +574,7 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
         bundle: Bundle?,
         fileName: String?,
         legacyBundleID: String?,
+        localization: String?,
         isPortableMac: Bool
     ) -> [SystemSettingSubPane] {
         guard let rawName = fileName?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -479,7 +587,19 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
             ? String(rawName.dropLast(".searchTerms".count))
             : rawName
 
-        guard let termsURL = bundle?.url(forResource: baseName, withExtension: "searchTerms"),
+        let termsURL: URL?
+        if let localization, !localization.isEmpty {
+            termsURL = bundle?.url(
+                forResource: baseName,
+                withExtension: "searchTerms",
+                subdirectory: nil,
+                localization: localization
+            ) ?? bundle?.url(forResource: baseName, withExtension: "searchTerms")
+        } else {
+            termsURL = bundle?.url(forResource: baseName, withExtension: "searchTerms")
+        }
+
+        guard let termsURL,
               let data = try? Data(contentsOf: termsURL),
               let plist = try? PropertyListSerialization.propertyList(
                   from: data,
@@ -499,13 +619,15 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
                 continue
             }
 
+            let groupPortableOnly = (groupDict["portableOnly"] as? Bool) ?? false
+            let groupDesktopOnly = (groupDict["desktopOnly"] as? Bool) ?? false
             let trimmedGroupID = groupKey.trimmingCharacters(in: .whitespacesAndNewlines)
             let groupID = trimmedGroupID.isEmpty ? nil : trimmedGroupID
             let anchorURL = makeAnchorURL(legacyBundleID: legacyBundleID, groupID: groupID)
 
             for entry in entries {
-                let isPortableOnly = (entry["portableOnly"] as? Bool) ?? false
-                let isDesktopOnly = (entry["desktopOnly"] as? Bool) ?? false
+                let isPortableOnly = groupPortableOnly || ((entry["portableOnly"] as? Bool) ?? false)
+                let isDesktopOnly = groupDesktopOnly || ((entry["desktopOnly"] as? Bool) ?? false)
                 if isPortableMac && isDesktopOnly {
                     continue
                 }
@@ -561,6 +683,8 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
     public let sourceID: String = "system-settings"
 
     // Tier 1: Pane display name & explicit primary synonyms.
+    private static let wholeWordNameFloor: Double = 660.0
+    private static let wholeWordNameBoost: Double = 340.0
     private static let exactOrPrefixNameBoost: Double = 280.0
     private static let wordBoundaryNameBoost: Double = 240.0
     private static let fuzzyNameBoost: Double = 160.0
@@ -569,8 +693,13 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
 
     // Tier 2: Explicit sub-pane titles & compound pane+sub-pane matches.
     private static let exactSubPaneTitleScore: Double = 720.0
-    private static let compoundTitleMatchScore: Double = 680.0
-    private static let compoundIndexMatchScore: Double = 640.0
+    private static let compoundExactTitleScore: Double = 710.0
+    private static let compoundExactIndexScore: Double = 690.0
+    private static let compoundOrderedTitleScore: Double = 680.0
+    private static let compoundOrderedIndexScore: Double = 665.0
+    private static let compoundTokenTitleScore: Double = 650.0
+    private static let compoundTokenIndexScore: Double = 630.0
+    private static let exactMultiTokenIndexPhraseScore: Double = 620.0
     private static let prefixSubPaneTitleScore: Double = 560.0
     private static let wordBoundarySubPaneTitleScore: Double = 540.0
     private static let tokenSubPaneTitleScore: Double = 520.0
@@ -583,6 +712,7 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
     private static let wordBoundaryIndexTermScore: Double = 340.0
     private static let tokenIndexTermScore: Double = 320.0
 
+    private static let incidentalFrecencyCap: Double = 60.0
     private static let minimumPartialQueryLength: Int = 4
     private static let shortExactAcronymAllowlist: Set<String> = [
         "dns", "vpn", "ssh", "ftp", "smb", "ntp", "ram", "cpu", "gpu", "usb", "nfc", "hdr", "fps", "ip",
@@ -658,6 +788,7 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
             let chosenSnippet: String?
             let chosenActionURL: String
             let chosenMatchID: String
+            let chosenIsIncidental: Bool
 
             switch (displayNameResult, subPaneResult) {
             case let (name?, sub?):
@@ -668,18 +799,21 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                         chosenSnippet = nil
                         chosenActionURL = pane.settingsURL
                         chosenMatchID = "setting:\(pane.bundleID)"
+                        chosenIsIncidental = false
                     } else if sub.score > name.score {
                         chosenLexical = sub.score
                         chosenRanges = name.matchedRanges
                         chosenSnippet = sub.snippet
                         chosenActionURL = sub.actionURL ?? pane.settingsURL
                         chosenMatchID = sub.matchID(bundleID: pane.bundleID)
+                        chosenIsIncidental = sub.isIncidental
                     } else {
                         chosenLexical = name.score
                         chosenRanges = name.matchedRanges
                         chosenSnippet = nil
                         chosenActionURL = pane.settingsURL
                         chosenMatchID = "setting:\(pane.bundleID)"
+                        chosenIsIncidental = false
                     }
                 } else {
                     // Prefer pane displayName match over non-exact sub-pane or incidental index hits.
@@ -688,6 +822,7 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                     chosenSnippet = nil
                     chosenActionURL = pane.settingsURL
                     chosenMatchID = "setting:\(pane.bundleID)"
+                    chosenIsIncidental = false
                 }
             case let (name?, nil):
                 chosenLexical = name.score
@@ -695,28 +830,27 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                 chosenSnippet = nil
                 chosenActionURL = pane.settingsURL
                 chosenMatchID = "setting:\(pane.bundleID)"
+                chosenIsIncidental = false
             case let (nil, sub?):
                 chosenLexical = sub.score
                 chosenRanges = []
                 chosenSnippet = sub.snippet
                 chosenActionURL = sub.actionURL ?? pane.settingsURL
                 chosenMatchID = sub.matchID(bundleID: pane.bundleID)
+                chosenIsIncidental = sub.isIncidental
             case (nil, nil):
                 continue
             }
 
-            let frecencyScore: Double
-            if chosenActionURL == pane.settingsURL && chosenMatchID == "setting:\(pane.bundleID)" {
-                frecencyScore = max(
-                    HybridRanker.frecencyBoost(for: frecencySignals[chosenActionURL] ?? .zero, weights: weights),
-                    HybridRanker.frecencyBoost(for: frecencySignals[pane.bundlePath] ?? .zero, weights: weights)
-                )
-            } else {
-                frecencyScore = max(
-                    HybridRanker.frecencyBoost(for: frecencySignals[chosenActionURL] ?? .zero, weights: weights),
-                    HybridRanker.frecencyBoost(for: frecencySignals[chosenMatchID] ?? .zero, weights: weights)
-                )
-            }
+            // Strictly isolate Settings frecency to stable `match.id` so distinct sub-panes
+            // sharing a fallback URL never leak boosts across each other.
+            let rawBoost = HybridRanker.frecencyBoost(
+                for: frecencySignals[chosenMatchID] ?? .zero,
+                weights: weights
+            )
+            let frecencyScore = chosenIsIncidental
+                ? min(Self.incidentalFrecencyCap, rawBoost)
+                : rawBoost
             let finalScore = chosenLexical + frecencyScore
 
             matches.append(
@@ -770,6 +904,7 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
         let isExactTitle: Bool
         let isPrimarySynonym: Bool
         let isCompound: Bool
+        let isIncidental: Bool
         let priority: Int
         let textLength: Int
 
@@ -810,23 +945,30 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
 
         let normalizedDisplay = normalizeForMatching(pane.displayName)
         let isWordMatch = containsAtWordBoundary(needle: normalizedQuery, in: normalizedDisplay)
+        let isWholeWordMatch = normalizedQuery.count >= Self.minimumPartialQueryLength
+            && containsWholeWord(needle: normalizedQuery, in: normalizedDisplay)
 
         var best: NameMatchCandidate?
+
+        func computeScore(base: Double, isExactOrPrefix: Bool) -> Double {
+            if isWholeWordMatch {
+                return max(base, Self.wholeWordNameFloor) + Self.wholeWordNameBoost
+            }
+            if isExactOrPrefix {
+                return base + Self.exactOrPrefixNameBoost
+            }
+            if isWordMatch {
+                return base + Self.wordBoundaryNameBoost
+            }
+            return base + Self.fuzzyNameBoost
+        }
 
         if let direct = FuzzyMatcher.score(prepared: directPrepared, item: syntheticItem),
            !direct.matchedRanges.isEmpty
         {
             if direct.isExactOrPrefix || isWordMatch || normalizedQuery.count >= Self.minimumPartialQueryLength {
-                let boost: Double
-                if direct.isExactOrPrefix {
-                    boost = Self.exactOrPrefixNameBoost
-                } else if isWordMatch {
-                    boost = Self.wordBoundaryNameBoost
-                } else {
-                    boost = Self.fuzzyNameBoost
-                }
                 best = NameMatchCandidate(
-                    score: direct.score + boost,
+                    score: computeScore(base: direct.score, isExactOrPrefix: direct.isExactOrPrefix),
                     matchedRanges: direct.matchedRanges,
                     isExactOrPrefix: direct.isExactOrPrefix
                 )
@@ -844,15 +986,7 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                !alias.matchedRanges.isEmpty,
                alias.isExactOrPrefix || isWordMatch || normalizedQuery.count >= Self.minimumPartialQueryLength
             {
-                let boost: Double
-                if alias.isExactOrPrefix {
-                    boost = Self.exactOrPrefixNameBoost
-                } else if isWordMatch {
-                    boost = Self.wordBoundaryNameBoost
-                } else {
-                    boost = Self.fuzzyNameBoost
-                }
-                let aliasScore = alias.score + boost
+                let aliasScore = computeScore(base: alias.score, isExactOrPrefix: alias.isExactOrPrefix)
                 if best == nil || aliasScore > best!.score {
                     let mappedRanges = mapNormalizedDisplayRanges(
                         normalizedQuery: normalizedQuery,
@@ -894,7 +1028,7 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
             }
         }
 
-        // Tier 1: Explicit primary synonyms (e.g., "dark" -> Appearance).
+        // Tier 1: Explicit primary synonyms (e.g., "dark" -> Appearance, "permissions" -> Privacy & Security).
         for rawSynonym in pane.primarySynonyms {
             let normalized = normalizeForMatching(rawSynonym)
             guard !normalized.isEmpty else { continue }
@@ -909,7 +1043,8 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                         isExactTitle: false,
                         isPrimarySynonym: true,
                         isCompound: false,
-                        priority: 6,
+                        isIncidental: false,
+                        priority: 8,
                         textLength: normalized.count
                     )
                 )
@@ -925,12 +1060,15 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                         isExactTitle: false,
                         isPrimarySynonym: true,
                         isCompound: false,
-                        priority: 5,
+                        isIncidental: false,
+                        priority: 7,
                         textLength: normalized.count
                     )
                 )
             }
         }
+
+        let isShortExactAcronym = Self.shortExactAcronymAllowlist.contains(normalizedQuery)
 
         // Structured sub-panes (Tier 2 titles, compound pane+sub-pane, Tier 3 incidental index terms).
         for subPane in pane.subPanes {
@@ -949,7 +1087,23 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                             isExactTitle: true,
                             isPrimarySynonym: false,
                             isCompound: false,
-                            priority: 6,
+                            isIncidental: false,
+                            priority: 8,
+                            textLength: normalizedTitle.count
+                        )
+                    )
+                } else if isShortExactAcronym && containsWholeWord(needle: normalizedQuery, in: normalizedTitle) {
+                    consider(
+                        SubPaneMatchCandidate(
+                            score: Self.wordBoundarySubPaneTitleScore,
+                            snippet: subPane.title,
+                            groupID: subPane.groupID,
+                            actionURL: subPane.anchorURL,
+                            isExactTitle: false,
+                            isPrimarySynonym: false,
+                            isCompound: false,
+                            isIncidental: false,
+                            priority: 4,
                             textLength: normalizedTitle.count
                         )
                     )
@@ -964,7 +1118,8 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                                 isExactTitle: false,
                                 isPrimarySynonym: false,
                                 isCompound: false,
-                                priority: 4,
+                                isIncidental: false,
+                                priority: 5,
                                 textLength: normalizedTitle.count
                             )
                         )
@@ -982,7 +1137,8 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                                 isExactTitle: false,
                                 isPrimarySynonym: false,
                                 isCompound: false,
-                                priority: isLongSentence ? 2 : 3,
+                                isIncidental: false,
+                                priority: isLongSentence ? 3 : 4,
                                 textLength: normalizedTitle.count
                             )
                         )
@@ -1000,7 +1156,8 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                                 isExactTitle: false,
                                 isPrimarySynonym: false,
                                 isCompound: false,
-                                priority: isLongSentence ? 1 : 3,
+                                isIncidental: false,
+                                priority: isLongSentence ? 2 : 4,
                                 textLength: normalizedTitle.count
                             )
                         )
@@ -1008,28 +1165,36 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                 }
             }
 
-            // Tier 3: Incidental index synonyms (capped strictly below strong filename matches).
+            // Tier 3: Incidental index synonyms (single-word matches stay strictly capped <= 440).
             var allIndexTokens: [String] = []
+            var normalizedIndexTerms: [String] = []
+            normalizedIndexTerms.reserveCapacity(subPane.indexTerms.count)
+
             for rawTerm in subPane.indexTerms {
                 let normalizedTerm = normalizeForMatching(rawTerm)
                 guard !normalizedTerm.isEmpty else { continue }
+                normalizedIndexTerms.append(normalizedTerm)
                 let termTokens = tokenizeNormalized(normalizedTerm)
                 allIndexTokens.append(contentsOf: termTokens)
 
                 let canMatchExact = normalizedQuery.count >= Self.minimumPartialQueryLength
-                    || Self.shortExactAcronymAllowlist.contains(normalizedQuery)
+                    || isShortExactAcronym
 
                 if normalizedQuery == normalizedTerm && canMatchExact {
+                    let isMultiTokenExact = queryTokens.count >= 2
                     consider(
                         SubPaneMatchCandidate(
-                            score: Self.exactIndexTermScore,
+                            score: isMultiTokenExact
+                                ? Self.exactMultiTokenIndexPhraseScore
+                                : Self.exactIndexTermScore,
                             snippet: subPane.title.isEmpty ? rawTerm : subPane.title,
                             groupID: subPane.groupID,
                             actionURL: subPane.anchorURL,
                             isExactTitle: false,
                             isPrimarySynonym: false,
                             isCompound: false,
-                            priority: 2,
+                            isIncidental: !isMultiTokenExact,
+                            priority: isMultiTokenExact ? 6 : 2,
                             textLength: normalizedTerm.count
                         )
                     )
@@ -1044,6 +1209,7 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                                 isExactTitle: false,
                                 isPrimarySynonym: false,
                                 isCompound: false,
+                                isIncidental: true,
                                 priority: 1,
                                 textLength: normalizedTerm.count
                             )
@@ -1058,6 +1224,7 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                                 isExactTitle: false,
                                 isPrimarySynonym: false,
                                 isCompound: false,
+                                isIncidental: true,
                                 priority: 1,
                                 textLength: normalizedTerm.count
                             )
@@ -1072,6 +1239,7 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                                 isExactTitle: false,
                                 isPrimarySynonym: false,
                                 isCompound: false,
+                                isIncidental: true,
                                 priority: 0,
                                 textLength: normalizedTerm.count
                             )
@@ -1080,7 +1248,9 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                 }
             }
 
-            // Compound query across pane displayName + sub-pane (e.g. "privacy camera", "network dns").
+            // Compound query across pane displayName + sub-pane (e.g. "privacy screen recording", "network dns").
+            // Precedence: exact title > exact index phrase > ordered title phrase > ordered index phrase
+            //             > unordered title tokens > unordered combined tokens.
             if queryTokens.count >= 2 && !displayTokens.isEmpty {
                 var matchedDisplayCount = 0
                 var remainingTokens: [String] = []
@@ -1092,25 +1262,40 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                     }
                 }
                 if matchedDisplayCount > 0 && !remainingTokens.isEmpty {
-                    let allRemainingInTitle = allQueryTokensMatch(remainingTokens, targetTokens: titleTokens)
-                    let allRemainingInSubPane = allRemainingInTitle
-                        || allQueryTokensMatch(remainingTokens, targetTokens: titleTokens + allIndexTokens)
-                    if allRemainingInSubPane {
+                    let remainingPhrase = remainingTokens.joined(separator: " ")
+                    let compoundMatch: (priority: Int, score: Double)?
+
+                    if !normalizedTitle.isEmpty && normalizedTitle == remainingPhrase {
+                        compoundMatch = (8, Self.compoundExactTitleScore)
+                    } else if normalizedIndexTerms.contains(remainingPhrase) {
+                        compoundMatch = (7, Self.compoundExactIndexScore)
+                    } else if !normalizedTitle.isEmpty && containsWholeWord(needle: remainingPhrase, in: normalizedTitle) {
+                        compoundMatch = (6, Self.compoundOrderedTitleScore)
+                    } else if normalizedIndexTerms.contains(where: { containsWholeWord(needle: remainingPhrase, in: $0) }) {
+                        compoundMatch = (5, Self.compoundOrderedIndexScore)
+                    } else if allQueryTokensMatch(remainingTokens, targetTokens: titleTokens) {
+                        compoundMatch = (4, Self.compoundTokenTitleScore)
+                    } else if allQueryTokensMatch(remainingTokens, targetTokens: titleTokens + allIndexTokens) {
+                        compoundMatch = (3, Self.compoundTokenIndexScore)
+                    } else {
+                        compoundMatch = nil
+                    }
+
+                    if let compoundMatch {
                         let snippet = !subPane.title.isEmpty
                             ? subPane.title
                             : (subPane.indexTerms.first ?? pane.displayName)
                         consider(
                             SubPaneMatchCandidate(
-                                score: allRemainingInTitle
-                                    ? Self.compoundTitleMatchScore
-                                    : Self.compoundIndexMatchScore,
+                                score: compoundMatch.score,
                                 snippet: snippet,
                                 groupID: subPane.groupID,
                                 actionURL: subPane.anchorURL,
                                 isExactTitle: false,
                                 isPrimarySynonym: false,
                                 isCompound: true,
-                                priority: 5,
+                                isIncidental: false,
+                                priority: compoundMatch.priority,
                                 textLength: normalizedTitle.isEmpty ? snippet.count : normalizedTitle.count
                             )
                         )
@@ -1125,7 +1310,7 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                 let normalizedKeyword = normalizeForMatching(rawKeyword)
                 guard !normalizedKeyword.isEmpty else { continue }
                 let canMatchExact = normalizedQuery.count >= Self.minimumPartialQueryLength
-                    || Self.shortExactAcronymAllowlist.contains(normalizedQuery)
+                    || isShortExactAcronym
                 if normalizedQuery == normalizedKeyword && canMatchExact {
                     consider(
                         SubPaneMatchCandidate(
@@ -1136,6 +1321,7 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                             isExactTitle: false,
                             isPrimarySynonym: false,
                             isCompound: false,
+                            isIncidental: true,
                             priority: 2,
                             textLength: normalizedKeyword.count
                         )
@@ -1152,6 +1338,7 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                             isExactTitle: false,
                             isPrimarySynonym: false,
                             isCompound: false,
+                            isIncidental: true,
                             priority: 1,
                             textLength: normalizedKeyword.count
                         )
@@ -1246,6 +1433,29 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                 atBoundary = !prev.isLetter && !prev.isNumber
             }
             if atBoundary {
+                return true
+            }
+            searchStart = haystack.index(after: range.lowerBound)
+        }
+        return false
+    }
+
+    private func containsWholeWord(needle: String, in haystack: String) -> Bool {
+        var searchStart = haystack.startIndex
+        while searchStart < haystack.endIndex,
+              let range = haystack.range(of: needle, range: searchStart..<haystack.endIndex)
+        {
+            let leftOK = range.lowerBound == haystack.startIndex
+                || {
+                    let prev = haystack[haystack.index(before: range.lowerBound)]
+                    return !prev.isLetter && !prev.isNumber
+                }()
+            let rightOK = range.upperBound == haystack.endIndex
+                || {
+                    let next = haystack[range.upperBound]
+                    return !next.isLetter && !next.isNumber
+                }()
+            if leftOK && rightOK {
                 return true
             }
             searchStart = haystack.index(after: range.lowerBound)

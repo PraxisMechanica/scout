@@ -190,27 +190,7 @@ public enum HybridRanker {
                 if let kindFilter, match.item.kind != kindFilter {
                     continue
                 }
-                let key: MergeKey
-                switch match.matchSource {
-                case .fileContent:
-                    key = MergeKey(
-                        path: match.item.path,
-                        matchSource: .fileContent,
-                        snippet: match.snippet
-                    )
-                case .systemSetting:
-                    key = MergeKey(
-                        path: match.id,
-                        matchSource: .systemSetting,
-                        snippet: nil
-                    )
-                case .application, .filename, .semanticFilename:
-                    key = MergeKey(
-                        path: match.item.path,
-                        matchSource: nil,
-                        snippet: nil
-                    )
-                }
+                let key = mergeKey(for: match)
                 if let existing = bestByKey[key] {
                     if isBetterMergedMatch(match, than: existing) {
                         bestByKey[key] = match
@@ -231,7 +211,65 @@ public enum HybridRanker {
         return merged
     }
 
+    /// Deduplicates a single source's matches using the same key as `merge`,
+    /// keeping the best duplicate while preserving the source's ordering.
+    public static func deduplicatePreservingOrder(
+        _ matches: [SearchMatch],
+        limit: Int,
+        kindFilter: ItemKind? = nil
+    ) -> [SearchMatch] {
+        guard limit > 0, !matches.isEmpty else { return [] }
+
+        var result: [SearchMatch] = []
+        result.reserveCapacity(min(matches.count, limit))
+        var indexByKey: [MergeKey: Int] = [:]
+        indexByKey.reserveCapacity(matches.count)
+
+        for match in matches {
+            if let kindFilter, match.item.kind != kindFilter {
+                continue
+            }
+            let key = mergeKey(for: match)
+            if let existingIndex = indexByKey[key] {
+                if isBetterMergedMatch(match, than: result[existingIndex]) {
+                    result[existingIndex] = match
+                }
+            } else {
+                indexByKey[key] = result.count
+                result.append(match)
+            }
+        }
+
+        if result.count > limit {
+            return Array(result.prefix(limit))
+        }
+        return result
+    }
+
     // MARK: - Helpers
+
+    private static func mergeKey(for match: SearchMatch) -> MergeKey {
+        switch match.matchSource {
+        case .fileContent:
+            return MergeKey(
+                path: match.item.path,
+                matchSource: .fileContent,
+                snippet: match.snippet
+            )
+        case .systemSetting:
+            return MergeKey(
+                path: match.id,
+                matchSource: .systemSetting,
+                snippet: nil
+            )
+        case .application, .filename, .semanticFilename:
+            return MergeKey(
+                path: match.item.path,
+                matchSource: nil,
+                snippet: nil
+            )
+        }
+    }
 
     private static func rankEmptyQuery(
         candidates: [CandidateSignals],
