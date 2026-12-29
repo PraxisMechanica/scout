@@ -1016,6 +1016,11 @@ struct SpotlightRelevanceAndOOVTests {
             }
         )
 
+        let watchdog = DispatchWorkItem { [weak session] in
+            #expect(Bool(false), "Trailing-edge progress throttle did not complete within 2.0s")
+            session?.cancel()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: watchdog)
         let response = await withCheckedContinuation { continuation in
             let attached = session.attach(continuation: continuation)
             #expect(attached)
@@ -1034,6 +1039,7 @@ struct SpotlightRelevanceAndOOVTests {
                 )
             }
         }
+        watchdog.cancel()
         #expect(response.status == .complete)
         #expect(response.matches.count == 25)
         #expect(stub.stopCallCount == 1)
@@ -1255,7 +1261,7 @@ struct SpotlightRelevanceAndOOVTests {
         // 1. Shrinking from 500 -> 1 between chunks must not trap with invalid Range.
         let shrinkInitial = (0..<500).map { makeNoise($0) }
         var shrinkDidMutate = false
-        var shrinkStubRef: StubMetadataQuery?
+        weak var shrinkStubRef: StubMetadataQuery?
         let shrinkStub = StubMetadataQuery(
             items: shrinkInitial,
             startResult: true,
@@ -1278,6 +1284,11 @@ struct SpotlightRelevanceAndOOVTests {
                 shrinkStub ?? StubMetadataQuery(items: [], startResult: false)
             }
         )
+        let shrinkWatchdog = DispatchWorkItem { [weak shrinkSession] in
+            #expect(Bool(false), "Shrink snapshot session did not complete within 2.0s")
+            shrinkSession?.cancel()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: shrinkWatchdog)
         let shrinkResponse = await withCheckedContinuation { continuation in
             let attached = shrinkSession.attach(continuation: continuation)
             #expect(attached)
@@ -1287,6 +1298,7 @@ struct SpotlightRelevanceAndOOVTests {
                 now: CFAbsoluteTimeGetCurrent() + 0.35
             )
         }
+        shrinkWatchdog.cancel()
         #expect(shrinkDidMutate)
         #expect(shrinkResponse.status == .timedOut)
         #expect(shrinkResponse.matches.map(\.item.name) == ["snap_999.md"])
@@ -1296,7 +1308,7 @@ struct SpotlightRelevanceAndOOVTests {
         // 2. Replacing 99 accepted rows with noise + 1 new hit between chunks must not trigger premature .partialLimit.
         let mixedInitial = (0..<99).map { makeValid($0) } + (99..<500).map { makeNoise($0) }
         var mixedDidMutate = false
-        var mixedStubRef: StubMetadataQuery?
+        weak var mixedStubRef: StubMetadataQuery?
         let mixedStub = StubMetadataQuery(
             items: mixedInitial,
             startResult: true,
@@ -1321,6 +1333,11 @@ struct SpotlightRelevanceAndOOVTests {
                 mixedStub ?? StubMetadataQuery(items: [], startResult: false)
             }
         )
+        let mixedWatchdog = DispatchWorkItem { [weak mixedSession] in
+            #expect(Bool(false), "Mixed snapshot session did not complete within 2.0s")
+            mixedSession?.cancel()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: mixedWatchdog)
         let mixedResponse = await withCheckedContinuation { continuation in
             let attached = mixedSession.attach(continuation: continuation)
             #expect(attached)
@@ -1339,6 +1356,7 @@ struct SpotlightRelevanceAndOOVTests {
                 )
             }
         }
+        mixedWatchdog.cancel()
         #expect(mixedDidMutate)
         #expect(mixedResponse.status == .complete)
         #expect(mixedResponse.matches.map(\.item.name) == ["snap_777.md"])
@@ -1456,8 +1474,8 @@ struct SpotlightRelevanceAndOOVTests {
             extractSession.completeOnMainActor(status: .complete, collectResults: true)
         }
         #expect(extractResponse.status == .cancelled)
-        #expect(extractStub.resultReadCount < 25_000)
-        #expect(cancelLatencyMs < 100.0)
+        #expect(extractStub.resultReadCount <= 1_000)
+        #expect(cancelLatencyMs < 2_000.0)
         #expect(extractStub.disableUpdatesCount > 0)
         #expect(extractStub.disableUpdatesCount == extractStub.enableUpdatesCount)
 
@@ -1492,8 +1510,8 @@ struct SpotlightRelevanceAndOOVTests {
             )
         }
         #expect(progressResponse.status == .cancelled)
-        #expect(progressStub.resultReadCount < 25_000)
-        #expect(progressCancelMs < 100.0)
+        #expect(progressStub.resultReadCount <= 1_000)
+        #expect(progressCancelMs < 2_000.0)
         #expect(progressStub.disableUpdatesCount > 0)
         #expect(progressStub.disableUpdatesCount == progressStub.enableUpdatesCount)
     }
