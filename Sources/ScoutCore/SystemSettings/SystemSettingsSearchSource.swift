@@ -1,10 +1,39 @@
 import Foundation
+import IOKit.ps
+
+public struct SystemSettingSubPane: Sendable, Hashable {
+    public let groupID: String?
+    public let title: String
+    public let indexTerms: [String]
+    public let anchorURL: String?
+    public let isPortableOnly: Bool
+    public let isDesktopOnly: Bool
+
+    public init(
+        groupID: String? = nil,
+        title: String,
+        indexTerms: [String] = [],
+        anchorURL: String? = nil,
+        isPortableOnly: Bool = false,
+        isDesktopOnly: Bool = false
+    ) {
+        self.groupID = groupID
+        self.title = title
+        self.indexTerms = indexTerms
+        self.anchorURL = anchorURL
+        self.isPortableOnly = isPortableOnly
+        self.isDesktopOnly = isDesktopOnly
+    }
+}
 
 public struct SystemSettingPane: Sendable, Hashable {
     public let bundleID: String
     public let displayName: String
     public let bundlePath: String
     public let settingsURL: String
+    public let legacyBundleID: String?
+    public let primarySynonyms: [String]
+    public let subPanes: [SystemSettingSubPane]
     public let keywords: [String]
 
     public init(
@@ -12,13 +41,31 @@ public struct SystemSettingPane: Sendable, Hashable {
         displayName: String,
         bundlePath: String,
         settingsURL: String? = nil,
+        legacyBundleID: String? = nil,
+        primarySynonyms: [String] = [],
+        subPanes: [SystemSettingSubPane] = [],
         keywords: [String] = []
     ) {
         self.bundleID = bundleID
         self.displayName = displayName
         self.bundlePath = bundlePath
         self.settingsURL = settingsURL ?? "x-apple.systempreferences:\(bundleID)"
-        self.keywords = keywords
+        self.legacyBundleID = legacyBundleID
+        self.primarySynonyms = primarySynonyms
+        self.subPanes = subPanes
+        if !keywords.isEmpty {
+            self.keywords = keywords
+        } else {
+            var derived: [String] = []
+            derived.append(contentsOf: primarySynonyms)
+            for subPane in subPanes {
+                if !subPane.title.isEmpty {
+                    derived.append(subPane.title)
+                }
+                derived.append(contentsOf: subPane.indexTerms)
+            }
+            self.keywords = deduplicateStrings(derived)
+        }
     }
 }
 
@@ -42,70 +89,171 @@ public struct StaticSystemSettingsCatalog: SystemSettingsCatalog {
             bundleID: "com.apple.BluetoothSettings",
             displayName: "Bluetooth",
             bundlePath: "/System/Library/ExtensionKit/Extensions/Bluetooth.appex",
-            keywords: ["bluetooth", "airpods", "headphones", "wireless", "pair"]
+            legacyBundleID: "com.apple.preferences.Bluetooth",
+            primarySynonyms: ["bluetooth"],
+            subPanes: [
+                SystemSettingSubPane(
+                    groupID: "Bluetooth",
+                    title: "Bluetooth",
+                    indexTerms: ["airpods", "headphones", "wireless", "pair"],
+                    anchorURL: "x-apple.systempreferences:com.apple.preferences.Bluetooth"
+                ),
+            ]
         ),
         SystemSettingPane(
             bundleID: "com.apple.wifi-settings-extension",
             displayName: "Wi-Fi",
             bundlePath: "/System/Library/ExtensionKit/Extensions/Wi-Fi.appex",
-            keywords: ["wifi", "wi-fi", "wireless", "hotspot"]
+            legacyBundleID: "com.apple.preference.network",
+            primarySynonyms: ["wifi", "wi-fi"],
+            subPanes: [
+                SystemSettingSubPane(
+                    groupID: "Wi-Fi",
+                    title: "Wi-Fi",
+                    indexTerms: ["wireless", "hotspot"]
+                ),
+            ]
         ),
         SystemSettingPane(
             bundleID: "com.apple.Date-Time-Settings.extension",
             displayName: "Date & Time",
             bundlePath: "/System/Library/ExtensionKit/Extensions/DateAndTime Extension.appex",
-            keywords: ["date and time", "clock", "timezone", "time zone"]
+            legacyBundleID: "com.apple.preference.datetime",
+            subPanes: [
+                SystemSettingSubPane(
+                    groupID: "DateTimePref",
+                    title: "Date & Time",
+                    indexTerms: ["date and time", "clock", "timezone", "time zone"],
+                    anchorURL: "x-apple.systempreferences:com.apple.preference.datetime?DateTimePref"
+                ),
+            ]
         ),
         SystemSettingPane(
             bundleID: "com.apple.settings.PrivacySecurity.extension",
             displayName: "Privacy & Security",
             bundlePath: "/System/Library/ExtensionKit/Extensions/SecurityPrivacyExtension.appex",
-            keywords: [
-                "privacy and security",
-                "Full Disk Access",
-                "Calendars",
-                "camera",
-                "microphone",
-                "screen recording",
-                "permissions",
-                "FileVault",
+            legacyBundleID: "com.apple.preference.security",
+            subPanes: [
+                SystemSettingSubPane(
+                    groupID: "Privacy_AllFiles",
+                    title: "Full Disk Access",
+                    indexTerms: ["full disk access", "files", "complete", "disk"],
+                    anchorURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+                ),
+                SystemSettingSubPane(
+                    groupID: "Privacy_Calendars",
+                    title: "Allow applications to access Calendars",
+                    indexTerms: ["calendars", "privacy"],
+                    anchorURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars"
+                ),
+                SystemSettingSubPane(
+                    groupID: "Privacy_Camera",
+                    title: "Allow applications to access the camera",
+                    indexTerms: ["camera", "privacy", "access"],
+                    anchorURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+                ),
+                SystemSettingSubPane(
+                    groupID: "Privacy_Microphone",
+                    title: "Allow applications to access the microphone",
+                    indexTerms: ["microphone", "privacy", "access"],
+                    anchorURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+                ),
+                SystemSettingSubPane(
+                    groupID: "Privacy_ScreenCapture",
+                    title: "Screen Recording",
+                    indexTerms: ["screen recording", "permissions", "privacy"],
+                    anchorURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+                ),
+                SystemSettingSubPane(
+                    groupID: "FDE",
+                    title: "FileVault",
+                    indexTerms: ["filevault", "encryption", "disk"],
+                    anchorURL: "x-apple.systempreferences:com.apple.preference.security?FDE"
+                ),
             ]
         ),
         SystemSettingPane(
             bundleID: "com.apple.Displays-Settings.extension",
             displayName: "Displays",
             bundlePath: "/System/Library/ExtensionKit/Extensions/DisplaysExt.appex",
-            keywords: ["display", "monitor", "resolution", "Night Shift", "True Tone", "brightness"]
+            legacyBundleID: "com.apple.preference.displays",
+            subPanes: [
+                SystemSettingSubPane(
+                    groupID: "displaysDisplayTab",
+                    title: "Displays",
+                    indexTerms: ["display", "monitor", "resolution", "brightness"]
+                ),
+                SystemSettingSubPane(
+                    groupID: "nightShiftSection",
+                    title: "Night Shift",
+                    indexTerms: ["night shift", "warm", "color", "true tone"],
+                    anchorURL: "x-apple.systempreferences:com.apple.preference.displays?nightShiftSection"
+                ),
+            ]
         ),
         SystemSettingPane(
             bundleID: "com.apple.Sound-Settings.extension",
             displayName: "Sound",
             bundlePath: "/System/Library/ExtensionKit/Extensions/Sound.appex",
-            keywords: ["audio", "volume", "speaker", "microphone", "alert sound"]
+            legacyBundleID: "com.apple.preference.sound",
+            subPanes: [
+                SystemSettingSubPane(
+                    groupID: "output",
+                    title: "Sound Output",
+                    indexTerms: ["audio", "volume", "speaker", "microphone", "alert sound"]
+                ),
+            ]
         ),
         SystemSettingPane(
             bundleID: "com.apple.Battery-Settings.extension",
             displayName: "Battery",
             bundlePath: "/System/Library/ExtensionKit/Extensions/PowerPreferences.appex",
-            keywords: ["power", "energy", "low power mode", "battery health"]
+            subPanes: [
+                SystemSettingSubPane(
+                    groupID: "battery",
+                    title: "Battery",
+                    indexTerms: ["power", "energy", "low power mode", "battery health"]
+                ),
+            ]
         ),
         SystemSettingPane(
             bundleID: "com.apple.Keyboard-Settings.extension",
             displayName: "Keyboard",
             bundlePath: "/System/Library/ExtensionKit/Extensions/KeyboardSettings.appex",
-            keywords: ["shortcuts", "input sources", "dictation", "key repeat"]
+            legacyBundleID: "com.apple.preference.keyboard",
+            subPanes: [
+                SystemSettingSubPane(
+                    groupID: "shortcutsTab",
+                    title: "Keyboard Shortcuts",
+                    indexTerms: ["shortcuts", "input sources", "dictation", "key repeat"]
+                ),
+            ]
         ),
         SystemSettingPane(
             bundleID: "com.apple.Network-Settings.extension",
             displayName: "Network",
             bundlePath: "/System/Library/ExtensionKit/Extensions/Network.appex",
-            keywords: ["vpn", "dns", "proxy", "ip", "ethernet", "firewall"]
+            legacyBundleID: "com.apple.preference.network",
+            subPanes: [
+                SystemSettingSubPane(
+                    groupID: "DNS",
+                    title: "DNS servers",
+                    indexTerms: ["dns", "vpn", "proxy", "ip", "ethernet", "firewall"],
+                    anchorURL: "x-apple.systempreferences:com.apple.preference.network?DNS"
+                ),
+            ]
         ),
         SystemSettingPane(
             bundleID: "com.apple.Software-Update-Settings.extension",
             displayName: "Software Update",
             bundlePath: "/System/Library/ExtensionKit/Extensions/SoftwareUpdateSettingsExtension.appex",
-            keywords: ["updates", "upgrade", "automatic updates", "beta updates"]
+            subPanes: [
+                SystemSettingSubPane(
+                    groupID: "updates",
+                    title: "Software Update",
+                    indexTerms: ["updates", "upgrade", "automatic updates", "beta updates"]
+                ),
+            ]
         ),
     ]
 }
@@ -123,29 +271,54 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
         "com.apple.HeadphoneSettings": "Headphones",
     ]
 
-    public static let supplementalSynonymsByBundleID: [String: [String]] = [
-        "com.apple.BluetoothSettings": ["bluetooth", "airpods", "headphones"],
-        "com.apple.wifi-settings-extension": ["wifi", "wi-fi", "wireless"],
-        "com.apple.Date-Time-Settings.extension": ["date and time", "clock", "timezone", "time zone"],
+    public static let primarySynonymsByBundleID: [String: [String]] = [
+        "com.apple.Appearance-Settings.extension": ["dark", "dark mode", "light mode", "theme"],
+    ]
+
+    public static let supplementalSubPanesByBundleID: [String: [SystemSettingSubPane]] = [
         "com.apple.settings.PrivacySecurity.extension": [
-            "privacy and security",
-            "full disk access",
-            "camera",
-            "microphone",
-            "screen recording",
-            "permissions",
+            SystemSettingSubPane(
+                groupID: "Privacy_AllFiles",
+                title: "Full Disk Access",
+                indexTerms: ["full disk access", "fda"],
+                anchorURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+            ),
         ],
-        "com.apple.Displays-Settings.extension": ["display", "monitor", "resolution", "night shift"],
-        "com.apple.Sound-Settings.extension": ["audio", "volume", "speaker"],
-        "com.apple.Battery-Settings.extension": ["power", "energy"],
-        "com.apple.Network-Settings.extension": ["vpn", "dns", "proxy", "ip"],
-        "com.apple.Software-Update-Settings.extension": ["updates"],
+        "com.apple.Displays-Settings.extension": [
+            SystemSettingSubPane(
+                groupID: "nightShiftSection",
+                title: "Night Shift",
+                indexTerms: ["night shift"],
+                anchorURL: "x-apple.systempreferences:com.apple.preference.displays?nightShiftSection"
+            ),
+        ],
     ]
 
     public let extensionsDirectory: String
+    public let isPortableMac: Bool
 
-    public init(extensionsDirectory: String = Self.defaultExtensionsDirectory) {
+    public init(
+        extensionsDirectory: String = Self.defaultExtensionsDirectory,
+        isPortableMac: Bool = Self.detectIsPortableMac()
+    ) {
         self.extensionsDirectory = extensionsDirectory
+        self.isPortableMac = isPortableMac
+    }
+
+    public static func detectIsPortableMac() -> Bool {
+        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let list = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef]
+        else {
+            return false
+        }
+        return list.contains { powerSource in
+            guard let desc = IOPSGetPowerSourceDescription(snapshot, powerSource)?.takeUnretainedValue() as? [String: Any],
+                  let type = desc[kIOPSTypeKey] as? String
+            else {
+                return false
+            }
+            return type == kIOPSInternalBatteryType
+        }
     }
 
     public func loadPanes() -> [SystemSettingPane] {
@@ -201,22 +374,45 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
                 continue
             }
 
-            let displayName = Self.resolveDisplayName(bundleID: bundleID, bundleURL: url, infoDict: dict)
+            let bundle = Bundle(url: url)
+            let isEnglish = Self.isEnglishLocalization(bundle: bundle)
+            let displayName = Self.resolveDisplayName(
+                bundleID: bundleID,
+                bundle: bundle,
+                bundleURL: url,
+                infoDict: dict
+            )
             guard !displayName.isEmpty else {
                 continue
             }
 
+            let rawLegacy = (settingsAttrs?["legacyBundleIdentifier"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let legacyBundleID = (rawLegacy?.isEmpty == false) ? rawLegacy : nil
+
             let searchTermsFileName = settingsAttrs?["searchTermsFileName"] as? String
-            let fileKeywords = Self.loadSearchTerms(bundleURL: url, fileName: searchTermsFileName)
-            let supplemental = Self.supplementalSynonymsByBundleID[bundleID] ?? []
-            let keywords = Self.deduplicateKeywords(fileKeywords + supplemental)
+            var subPanes = Self.loadSubPanes(
+                bundle: bundle,
+                fileName: searchTermsFileName,
+                legacyBundleID: legacyBundleID,
+                isPortableMac: isPortableMac
+            )
+            var primarySynonyms: [String] = []
+            if isEnglish {
+                if let extraSubPanes = Self.supplementalSubPanesByBundleID[bundleID] {
+                    subPanes.append(contentsOf: extraSubPanes)
+                }
+                primarySynonyms = Self.primarySynonymsByBundleID[bundleID] ?? []
+            }
 
             panes.append(
                 SystemSettingPane(
                     bundleID: bundleID,
                     displayName: displayName,
                     bundlePath: url.path,
-                    keywords: keywords
+                    legacyBundleID: legacyBundleID,
+                    primarySynonyms: primarySynonyms,
+                    subPanes: subPanes
                 )
             )
         }
@@ -231,8 +427,16 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
         return panes
     }
 
+    private static func isEnglishLocalization(bundle: Bundle?) -> Bool {
+        guard let preferred = bundle?.preferredLocalizations.first?.lowercased() else {
+            return true
+        }
+        return preferred == "en" || preferred.hasPrefix("en-") || preferred.hasPrefix("en_")
+    }
+
     private static func resolveDisplayName(
         bundleID: String,
+        bundle: Bundle?,
         bundleURL: URL,
         infoDict: [String: Any]
     ) -> String {
@@ -240,7 +444,7 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
             return override
         }
 
-        let localized = Bundle(url: bundleURL)?.localizedInfoDictionary
+        let localized = bundle?.localizedInfoDictionary
         let candidates: [Any?] = [
             localized?["CFBundleDisplayName"],
             infoDict["NSPrefPaneIconLabel"],
@@ -259,7 +463,12 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
         return ""
     }
 
-    private static func loadSearchTerms(bundleURL: URL, fileName: String?) -> [String] {
+    private static func loadSubPanes(
+        bundle: Bundle?,
+        fileName: String?,
+        legacyBundleID: String?,
+        isPortableMac: Bool
+    ) -> [SystemSettingSubPane] {
         guard let rawName = fileName?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawName.isEmpty
         else {
@@ -269,11 +478,9 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
         let baseName = rawName.hasSuffix(".searchTerms")
             ? String(rawName.dropLast(".searchTerms".count))
             : rawName
-        let termsURL = bundleURL
-            .appendingPathComponent("Contents/Resources/en.lproj", isDirectory: true)
-            .appendingPathComponent("\(baseName).searchTerms")
 
-        guard let data = try? Data(contentsOf: termsURL),
+        guard let termsURL = bundle?.url(forResource: baseName, withExtension: "searchTerms"),
+              let data = try? Data(contentsOf: termsURL),
               let plist = try? PropertyListSerialization.propertyList(
                   from: data,
                   options: [],
@@ -283,59 +490,103 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
             return []
         }
 
-        var collected: [String] = []
-        for groupValue in plist.values {
-            guard let groupDict = groupValue as? [String: Any],
+        var collected: [SystemSettingSubPane] = []
+        let sortedGroupKeys = plist.keys.sorted()
+        for groupKey in sortedGroupKeys {
+            guard let groupDict = plist[groupKey] as? [String: Any],
                   let entries = groupDict["localizableStrings"] as? [[String: Any]]
             else {
                 continue
             }
+
+            let trimmedGroupID = groupKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            let groupID = trimmedGroupID.isEmpty ? nil : trimmedGroupID
+            let anchorURL = makeAnchorURL(legacyBundleID: legacyBundleID, groupID: groupID)
+
             for entry in entries {
-                if let title = entry["title"] as? String {
-                    let normalized = normalizeDisplayText(title)
-                    if !normalized.isEmpty {
-                        collected.append(normalized)
-                    }
+                let isPortableOnly = (entry["portableOnly"] as? Bool) ?? false
+                let isDesktopOnly = (entry["desktopOnly"] as? Bool) ?? false
+                if isPortableMac && isDesktopOnly {
+                    continue
                 }
+                if !isPortableMac && isPortableOnly {
+                    continue
+                }
+
+                let title = (entry["title"] as? String).map(normalizeDisplayText) ?? ""
+                var indexTerms: [String] = []
                 if let indexText = entry["index"] as? String {
                     for part in indexText.split(separator: ",") {
                         let normalized = normalizeDisplayText(String(part))
                         if !normalized.isEmpty {
-                            collected.append(normalized)
+                            indexTerms.append(normalized)
                         }
                     }
                 }
+                let dedupedIndex = deduplicateStrings(indexTerms)
+                if title.isEmpty && dedupedIndex.isEmpty {
+                    continue
+                }
+
+                collected.append(
+                    SystemSettingSubPane(
+                        groupID: groupID,
+                        title: title,
+                        indexTerms: dedupedIndex,
+                        anchorURL: anchorURL,
+                        isPortableOnly: isPortableOnly,
+                        isDesktopOnly: isDesktopOnly
+                    )
+                )
             }
         }
         return collected
     }
 
-    private static func deduplicateKeywords(_ rawKeywords: [String]) -> [String] {
-        var seen: Set<String> = []
-        var result: [String] = []
-        result.reserveCapacity(rawKeywords.count)
-        for keyword in rawKeywords {
-            let trimmed = normalizeDisplayText(keyword)
-            guard !trimmed.isEmpty else { continue }
-            let key = trimmed.lowercased()
-            if seen.insert(key).inserted {
-                result.append(trimmed)
-            }
+    private static func makeAnchorURL(legacyBundleID: String?, groupID: String?) -> String? {
+        guard let legacy = legacyBundleID, !legacy.isEmpty,
+              let group = groupID, !group.isEmpty
+        else {
+            return nil
         }
-        return result
+        let lowerGroup = group.lowercased()
+        if lowerGroup == "main" || lowerGroup == "tutorial" || group.contains("=") || group.contains(" ") {
+            return nil
+        }
+        return "x-apple.systempreferences:\(legacy)?\(group)"
     }
 }
 
 public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable {
     public let sourceID: String = "system-settings"
 
-    private static let exactOrPrefixNameBoost: Double = 320.0
-    private static let fuzzyNameBoost: Double = 200.0
-    private static let exactKeywordBaseScore: Double = 680.0
-    private static let exactKeywordBoost: Double = 160.0
-    private static let partialKeywordBaseScore: Double = 540.0
-    private static let partialKeywordBoost: Double = 80.0
-    private static let minimumPartialKeywordQueryLength: Int = 4
+    // Tier 1: Pane display name & explicit primary synonyms.
+    private static let exactOrPrefixNameBoost: Double = 280.0
+    private static let wordBoundaryNameBoost: Double = 240.0
+    private static let fuzzyNameBoost: Double = 160.0
+    private static let exactPrimarySynonymScore: Double = 740.0
+    private static let partialPrimarySynonymScore: Double = 580.0
+
+    // Tier 2: Explicit sub-pane titles & compound pane+sub-pane matches.
+    private static let exactSubPaneTitleScore: Double = 720.0
+    private static let compoundTitleMatchScore: Double = 680.0
+    private static let compoundIndexMatchScore: Double = 640.0
+    private static let prefixSubPaneTitleScore: Double = 560.0
+    private static let wordBoundarySubPaneTitleScore: Double = 540.0
+    private static let tokenSubPaneTitleScore: Double = 520.0
+    private static let sentenceSubPaneTitleScore: Double = 420.0
+    private static let sentenceTokenSubPaneTitleScore: Double = 380.0
+
+    // Tier 3: Incidental .searchTerms index synonyms (strictly below strong filename matches).
+    private static let exactIndexTermScore: Double = 440.0
+    private static let prefixIndexTermScore: Double = 360.0
+    private static let wordBoundaryIndexTermScore: Double = 340.0
+    private static let tokenIndexTermScore: Double = 320.0
+
+    private static let minimumPartialQueryLength: Int = 4
+    private static let shortExactAcronymAllowlist: Set<String> = [
+        "dns", "vpn", "ssh", "ftp", "smb", "ntp", "ram", "cpu", "gpu", "usb", "nfc", "hdr", "fps", "ip",
+    ]
 
     private let catalog: any SystemSettingsCatalog
     private let database: IndexDatabase?
@@ -390,13 +641,13 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
 
             let displayNameResult = scoreDisplayName(
                 pane: pane,
-                paneItem: paneItem,
+                paneID: paneItem.id,
                 normalizedQuery: normalizedQuery,
                 directPrepared: directPrepared,
                 normalizedPrepared: normalizedPrepared
             )
 
-            let keywordResult = scoreKeywords(
+            let subPaneResult = scoreSubPanesAndSynonyms(
                 pane: pane,
                 normalizedQuery: normalizedQuery,
                 queryTokens: queryTokens
@@ -405,43 +656,72 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
             let chosenLexical: Double
             let chosenRanges: [MatchedRange]
             let chosenSnippet: String?
+            let chosenActionURL: String
+            let chosenMatchID: String
 
-            switch (displayNameResult, keywordResult) {
-            case let (name?, keyword?):
-                if keyword.isExact && !name.isExactOrPrefix && keyword.score > name.score {
-                    chosenLexical = keyword.score
-                    chosenRanges = name.matchedRanges
-                    chosenSnippet = keyword.snippet
-                } else if name.score >= keyword.score {
+            switch (displayNameResult, subPaneResult) {
+            case let (name?, sub?):
+                if sub.isExactTitle || sub.isPrimarySynonym || sub.isCompound {
+                    if name.isExactOrPrefix && name.score >= sub.score {
+                        chosenLexical = name.score
+                        chosenRanges = name.matchedRanges
+                        chosenSnippet = nil
+                        chosenActionURL = pane.settingsURL
+                        chosenMatchID = "setting:\(pane.bundleID)"
+                    } else if sub.score > name.score {
+                        chosenLexical = sub.score
+                        chosenRanges = name.matchedRanges
+                        chosenSnippet = sub.snippet
+                        chosenActionURL = sub.actionURL ?? pane.settingsURL
+                        chosenMatchID = sub.matchID(bundleID: pane.bundleID)
+                    } else {
+                        chosenLexical = name.score
+                        chosenRanges = name.matchedRanges
+                        chosenSnippet = nil
+                        chosenActionURL = pane.settingsURL
+                        chosenMatchID = "setting:\(pane.bundleID)"
+                    }
+                } else {
+                    // Prefer pane displayName match over non-exact sub-pane or incidental index hits.
                     chosenLexical = name.score
                     chosenRanges = name.matchedRanges
                     chosenSnippet = nil
-                } else {
-                    chosenLexical = keyword.score
-                    chosenRanges = name.matchedRanges
-                    chosenSnippet = keyword.snippet
+                    chosenActionURL = pane.settingsURL
+                    chosenMatchID = "setting:\(pane.bundleID)"
                 }
             case let (name?, nil):
                 chosenLexical = name.score
                 chosenRanges = name.matchedRanges
                 chosenSnippet = nil
-            case let (nil, keyword?):
-                chosenLexical = keyword.score
+                chosenActionURL = pane.settingsURL
+                chosenMatchID = "setting:\(pane.bundleID)"
+            case let (nil, sub?):
+                chosenLexical = sub.score
                 chosenRanges = []
-                chosenSnippet = keyword.snippet
+                chosenSnippet = sub.snippet
+                chosenActionURL = sub.actionURL ?? pane.settingsURL
+                chosenMatchID = sub.matchID(bundleID: pane.bundleID)
             case (nil, nil):
                 continue
             }
 
-            let frecencyScore = max(
-                HybridRanker.frecencyBoost(for: frecencySignals[pane.settingsURL] ?? .zero, weights: weights),
-                HybridRanker.frecencyBoost(for: frecencySignals[pane.bundlePath] ?? .zero, weights: weights)
-            )
+            let frecencyScore: Double
+            if chosenActionURL == pane.settingsURL && chosenMatchID == "setting:\(pane.bundleID)" {
+                frecencyScore = max(
+                    HybridRanker.frecencyBoost(for: frecencySignals[chosenActionURL] ?? .zero, weights: weights),
+                    HybridRanker.frecencyBoost(for: frecencySignals[pane.bundlePath] ?? .zero, weights: weights)
+                )
+            } else {
+                frecencyScore = max(
+                    HybridRanker.frecencyBoost(for: frecencySignals[chosenActionURL] ?? .zero, weights: weights),
+                    HybridRanker.frecencyBoost(for: frecencySignals[chosenMatchID] ?? .zero, weights: weights)
+                )
+            }
             let finalScore = chosenLexical + frecencyScore
 
             matches.append(
                 SearchMatch(
-                    id: "setting:\(pane.bundleID)",
+                    id: chosenMatchID,
                     item: paneItem,
                     score: finalScore,
                     lexicalScore: chosenLexical,
@@ -450,7 +730,7 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                     matchedRanges: chosenRanges,
                     snippet: chosenSnippet,
                     matchSource: .systemSetting,
-                    actionURL: pane.settingsURL
+                    actionURL: chosenActionURL
                 )
             )
         }
@@ -482,12 +762,23 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
         let isExactOrPrefix: Bool
     }
 
-    private struct KeywordMatchCandidate {
+    private struct SubPaneMatchCandidate {
         let score: Double
         let snippet: String
-        let isExact: Bool
+        let groupID: String?
+        let actionURL: String?
+        let isExactTitle: Bool
+        let isPrimarySynonym: Bool
+        let isCompound: Bool
         let priority: Int
-        let keywordLength: Int
+        let textLength: Int
+
+        func matchID(bundleID: String) -> String {
+            if let groupID, !groupID.isEmpty {
+                return "setting:\(bundleID):\(groupID)"
+            }
+            return "setting:\(bundleID)"
+        }
     }
 
     private func loadCachedPanes() -> [SystemSettingPane] {
@@ -503,36 +794,64 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
 
     private func scoreDisplayName(
         pane: SystemSettingPane,
-        paneItem: IndexedItem,
+        paneID: Int64,
         normalizedQuery: String,
         directPrepared: FuzzyMatcher.PreparedQuery,
         normalizedPrepared: FuzzyMatcher.PreparedQuery
     ) -> NameMatchCandidate? {
-        var best: NameMatchCandidate?
-
-        if let direct = FuzzyMatcher.score(prepared: directPrepared, item: paneItem),
-           !direct.matchedRanges.isEmpty
-        {
-            let boost = direct.isExactOrPrefix ? Self.exactOrPrefixNameBoost : Self.fuzzyNameBoost
-            best = NameMatchCandidate(
-                score: direct.score + boost,
-                matchedRanges: direct.matchedRanges,
-                isExactOrPrefix: direct.isExactOrPrefix
-            )
-        }
+        // Synthetic pathless item prevents FuzzyMatcher from ever matching filesystem paths
+        // such as /System/Library/ExtensionKit/Extensions/...
+        let syntheticItem = IndexedItem(
+            id: paneID,
+            path: pane.displayName,
+            name: pane.displayName,
+            kind: .systemSetting
+        )
 
         let normalizedDisplay = normalizeForMatching(pane.displayName)
+        let isWordMatch = containsAtWordBoundary(needle: normalizedQuery, in: normalizedDisplay)
+
+        var best: NameMatchCandidate?
+
+        if let direct = FuzzyMatcher.score(prepared: directPrepared, item: syntheticItem),
+           !direct.matchedRanges.isEmpty
+        {
+            if direct.isExactOrPrefix || isWordMatch || normalizedQuery.count >= Self.minimumPartialQueryLength {
+                let boost: Double
+                if direct.isExactOrPrefix {
+                    boost = Self.exactOrPrefixNameBoost
+                } else if isWordMatch {
+                    boost = Self.wordBoundaryNameBoost
+                } else {
+                    boost = Self.fuzzyNameBoost
+                }
+                best = NameMatchCandidate(
+                    score: direct.score + boost,
+                    matchedRanges: direct.matchedRanges,
+                    isExactOrPrefix: direct.isExactOrPrefix
+                )
+            }
+        }
+
         if normalizedDisplay != pane.displayName.lowercased() {
             let aliasItem = IndexedItem(
-                id: paneItem.id,
+                id: paneID,
                 path: normalizedDisplay,
                 name: normalizedDisplay,
                 kind: .systemSetting
             )
             if let alias = FuzzyMatcher.score(prepared: normalizedPrepared, item: aliasItem),
-               !alias.matchedRanges.isEmpty
+               !alias.matchedRanges.isEmpty,
+               alias.isExactOrPrefix || isWordMatch || normalizedQuery.count >= Self.minimumPartialQueryLength
             {
-                let boost = alias.isExactOrPrefix ? Self.exactOrPrefixNameBoost : Self.fuzzyNameBoost
+                let boost: Double
+                if alias.isExactOrPrefix {
+                    boost = Self.exactOrPrefixNameBoost
+                } else if isWordMatch {
+                    boost = Self.wordBoundaryNameBoost
+                } else {
+                    boost = Self.fuzzyNameBoost
+                }
                 let aliasScore = alias.score + boost
                 if best == nil || aliasScore > best!.score {
                     let mappedRanges = mapNormalizedDisplayRanges(
@@ -552,71 +871,292 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
         return best
     }
 
-    private func scoreKeywords(
+    private func scoreSubPanesAndSynonyms(
         pane: SystemSettingPane,
         normalizedQuery: String,
         queryTokens: [String]
-    ) -> KeywordMatchCandidate? {
-        var best: KeywordMatchCandidate?
+    ) -> SubPaneMatchCandidate? {
+        var best: SubPaneMatchCandidate?
+        let displayTokens = tokenizeNormalized(normalizeForMatching(pane.displayName))
 
-        for rawKeyword in pane.keywords {
-            let normalizedKeyword = normalizeForMatching(rawKeyword)
-            guard !normalizedKeyword.isEmpty else { continue }
+        func consider(_ candidate: SubPaneMatchCandidate) {
+            guard let current = best else {
+                best = candidate
+                return
+            }
+            if candidate.priority > current.priority
+                || (candidate.priority == current.priority && candidate.score > current.score)
+                || (candidate.priority == current.priority
+                    && candidate.score == current.score
+                    && candidate.textLength < current.textLength)
+            {
+                best = candidate
+            }
+        }
 
-            let candidate: KeywordMatchCandidate?
-            if normalizedQuery == normalizedKeyword {
-                candidate = KeywordMatchCandidate(
-                    score: Self.exactKeywordBaseScore + Self.exactKeywordBoost,
-                    snippet: rawKeyword,
-                    isExact: true,
-                    priority: 3,
-                    keywordLength: normalizedKeyword.count
+        // Tier 1: Explicit primary synonyms (e.g., "dark" -> Appearance).
+        for rawSynonym in pane.primarySynonyms {
+            let normalized = normalizeForMatching(rawSynonym)
+            guard !normalized.isEmpty else { continue }
+
+            if normalizedQuery == normalized {
+                consider(
+                    SubPaneMatchCandidate(
+                        score: Self.exactPrimarySynonymScore,
+                        snippet: rawSynonym,
+                        groupID: nil,
+                        actionURL: nil,
+                        isExactTitle: false,
+                        isPrimarySynonym: true,
+                        isCompound: false,
+                        priority: 6,
+                        textLength: normalized.count
+                    )
                 )
-            } else if normalizedQuery.count >= Self.minimumPartialKeywordQueryLength {
-                let keywordTokens = tokenizeNormalized(normalizedKeyword)
-                if normalizedKeyword.hasPrefix(normalizedQuery) {
-                    candidate = KeywordMatchCandidate(
-                        score: Self.partialKeywordBaseScore + Self.partialKeywordBoost,
-                        snippet: rawKeyword,
-                        isExact: false,
-                        priority: 2,
-                        keywordLength: normalizedKeyword.count
+            } else if normalizedQuery.count >= Self.minimumPartialQueryLength,
+                      normalized.hasPrefix(normalizedQuery)
+            {
+                consider(
+                    SubPaneMatchCandidate(
+                        score: Self.partialPrimarySynonymScore,
+                        snippet: rawSynonym,
+                        groupID: nil,
+                        actionURL: nil,
+                        isExactTitle: false,
+                        isPrimarySynonym: true,
+                        isCompound: false,
+                        priority: 5,
+                        textLength: normalized.count
                     )
-                } else if containsAtWordBoundary(needle: normalizedQuery, in: normalizedKeyword) {
-                    candidate = KeywordMatchCandidate(
-                        score: Self.partialKeywordBaseScore + Self.partialKeywordBoost,
-                        snippet: rawKeyword,
-                        isExact: false,
-                        priority: 1,
-                        keywordLength: normalizedKeyword.count
+                )
+            }
+        }
+
+        // Structured sub-panes (Tier 2 titles, compound pane+sub-pane, Tier 3 incidental index terms).
+        for subPane in pane.subPanes {
+            let normalizedTitle = normalizeForMatching(subPane.title)
+            let titleTokens = tokenizeNormalized(normalizedTitle)
+
+            // Tier 2: Sub-pane title match.
+            if !normalizedTitle.isEmpty {
+                if normalizedQuery == normalizedTitle {
+                    consider(
+                        SubPaneMatchCandidate(
+                            score: Self.exactSubPaneTitleScore,
+                            snippet: subPane.title,
+                            groupID: subPane.groupID,
+                            actionURL: subPane.anchorURL,
+                            isExactTitle: true,
+                            isPrimarySynonym: false,
+                            isCompound: false,
+                            priority: 6,
+                            textLength: normalizedTitle.count
+                        )
                     )
-                } else if !queryTokens.isEmpty && allQueryTokensMatchKeyword(queryTokens, keywordTokens: keywordTokens) {
-                    candidate = KeywordMatchCandidate(
-                        score: Self.partialKeywordBaseScore + Self.partialKeywordBoost,
-                        snippet: rawKeyword,
-                        isExact: false,
-                        priority: 0,
-                        keywordLength: normalizedKeyword.count
-                    )
-                } else {
-                    candidate = nil
+                } else if normalizedQuery.count >= Self.minimumPartialQueryLength {
+                    if normalizedTitle.hasPrefix(normalizedQuery) {
+                        consider(
+                            SubPaneMatchCandidate(
+                                score: Self.prefixSubPaneTitleScore,
+                                snippet: subPane.title,
+                                groupID: subPane.groupID,
+                                actionURL: subPane.anchorURL,
+                                isExactTitle: false,
+                                isPrimarySynonym: false,
+                                isCompound: false,
+                                priority: 4,
+                                textLength: normalizedTitle.count
+                            )
+                        )
+                    } else if containsAtWordBoundary(needle: normalizedQuery, in: normalizedTitle) {
+                        let isLongSentence = titleTokens.count >= 4
+                            && (Double(queryTokens.count) / Double(max(1, titleTokens.count))) < 0.5
+                        consider(
+                            SubPaneMatchCandidate(
+                                score: isLongSentence
+                                    ? Self.sentenceSubPaneTitleScore
+                                    : Self.wordBoundarySubPaneTitleScore,
+                                snippet: subPane.title,
+                                groupID: subPane.groupID,
+                                actionURL: subPane.anchorURL,
+                                isExactTitle: false,
+                                isPrimarySynonym: false,
+                                isCompound: false,
+                                priority: isLongSentence ? 2 : 3,
+                                textLength: normalizedTitle.count
+                            )
+                        )
+                    } else if !queryTokens.isEmpty && allQueryTokensMatch(queryTokens, targetTokens: titleTokens) {
+                        let isLongSentence = titleTokens.count >= 4
+                            && (Double(queryTokens.count) / Double(max(1, titleTokens.count))) < 0.5
+                        consider(
+                            SubPaneMatchCandidate(
+                                score: isLongSentence
+                                    ? Self.sentenceTokenSubPaneTitleScore
+                                    : Self.tokenSubPaneTitleScore,
+                                snippet: subPane.title,
+                                groupID: subPane.groupID,
+                                actionURL: subPane.anchorURL,
+                                isExactTitle: false,
+                                isPrimarySynonym: false,
+                                isCompound: false,
+                                priority: isLongSentence ? 1 : 3,
+                                textLength: normalizedTitle.count
+                            )
+                        )
+                    }
                 }
-            } else {
-                candidate = nil
             }
 
-            guard let candidate else { continue }
-            if let current = best {
-                if candidate.priority > current.priority
-                    || (candidate.priority == current.priority && candidate.score > current.score)
-                    || (candidate.priority == current.priority
-                        && candidate.score == current.score
-                        && candidate.keywordLength < current.keywordLength)
-                {
-                    best = candidate
+            // Tier 3: Incidental index synonyms (capped strictly below strong filename matches).
+            var allIndexTokens: [String] = []
+            for rawTerm in subPane.indexTerms {
+                let normalizedTerm = normalizeForMatching(rawTerm)
+                guard !normalizedTerm.isEmpty else { continue }
+                let termTokens = tokenizeNormalized(normalizedTerm)
+                allIndexTokens.append(contentsOf: termTokens)
+
+                let canMatchExact = normalizedQuery.count >= Self.minimumPartialQueryLength
+                    || Self.shortExactAcronymAllowlist.contains(normalizedQuery)
+
+                if normalizedQuery == normalizedTerm && canMatchExact {
+                    consider(
+                        SubPaneMatchCandidate(
+                            score: Self.exactIndexTermScore,
+                            snippet: subPane.title.isEmpty ? rawTerm : subPane.title,
+                            groupID: subPane.groupID,
+                            actionURL: subPane.anchorURL,
+                            isExactTitle: false,
+                            isPrimarySynonym: false,
+                            isCompound: false,
+                            priority: 2,
+                            textLength: normalizedTerm.count
+                        )
+                    )
+                } else if normalizedQuery.count >= Self.minimumPartialQueryLength {
+                    if normalizedTerm.hasPrefix(normalizedQuery) {
+                        consider(
+                            SubPaneMatchCandidate(
+                                score: Self.prefixIndexTermScore,
+                                snippet: subPane.title.isEmpty ? rawTerm : subPane.title,
+                                groupID: subPane.groupID,
+                                actionURL: subPane.anchorURL,
+                                isExactTitle: false,
+                                isPrimarySynonym: false,
+                                isCompound: false,
+                                priority: 1,
+                                textLength: normalizedTerm.count
+                            )
+                        )
+                    } else if containsAtWordBoundary(needle: normalizedQuery, in: normalizedTerm) {
+                        consider(
+                            SubPaneMatchCandidate(
+                                score: Self.wordBoundaryIndexTermScore,
+                                snippet: subPane.title.isEmpty ? rawTerm : subPane.title,
+                                groupID: subPane.groupID,
+                                actionURL: subPane.anchorURL,
+                                isExactTitle: false,
+                                isPrimarySynonym: false,
+                                isCompound: false,
+                                priority: 1,
+                                textLength: normalizedTerm.count
+                            )
+                        )
+                    } else if !queryTokens.isEmpty && allQueryTokensMatch(queryTokens, targetTokens: termTokens) {
+                        consider(
+                            SubPaneMatchCandidate(
+                                score: Self.tokenIndexTermScore,
+                                snippet: subPane.title.isEmpty ? rawTerm : subPane.title,
+                                groupID: subPane.groupID,
+                                actionURL: subPane.anchorURL,
+                                isExactTitle: false,
+                                isPrimarySynonym: false,
+                                isCompound: false,
+                                priority: 0,
+                                textLength: normalizedTerm.count
+                            )
+                        )
+                    }
                 }
-            } else {
-                best = candidate
+            }
+
+            // Compound query across pane displayName + sub-pane (e.g. "privacy camera", "network dns").
+            if queryTokens.count >= 2 && !displayTokens.isEmpty {
+                var matchedDisplayCount = 0
+                var remainingTokens: [String] = []
+                for qToken in queryTokens {
+                    if tokenMatchesAny(qToken, in: displayTokens) {
+                        matchedDisplayCount += 1
+                    } else {
+                        remainingTokens.append(qToken)
+                    }
+                }
+                if matchedDisplayCount > 0 && !remainingTokens.isEmpty {
+                    let allRemainingInTitle = allQueryTokensMatch(remainingTokens, targetTokens: titleTokens)
+                    let allRemainingInSubPane = allRemainingInTitle
+                        || allQueryTokensMatch(remainingTokens, targetTokens: titleTokens + allIndexTokens)
+                    if allRemainingInSubPane {
+                        let snippet = !subPane.title.isEmpty
+                            ? subPane.title
+                            : (subPane.indexTerms.first ?? pane.displayName)
+                        consider(
+                            SubPaneMatchCandidate(
+                                score: allRemainingInTitle
+                                    ? Self.compoundTitleMatchScore
+                                    : Self.compoundIndexMatchScore,
+                                snippet: snippet,
+                                groupID: subPane.groupID,
+                                actionURL: subPane.anchorURL,
+                                isExactTitle: false,
+                                isPrimarySynonym: false,
+                                isCompound: true,
+                                priority: 5,
+                                textLength: normalizedTitle.isEmpty ? snippet.count : normalizedTitle.count
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        // Legacy flat keywords fallback (only when caller provided raw keywords without subPanes).
+        if pane.subPanes.isEmpty && !pane.keywords.isEmpty {
+            for rawKeyword in pane.keywords {
+                let normalizedKeyword = normalizeForMatching(rawKeyword)
+                guard !normalizedKeyword.isEmpty else { continue }
+                let canMatchExact = normalizedQuery.count >= Self.minimumPartialQueryLength
+                    || Self.shortExactAcronymAllowlist.contains(normalizedQuery)
+                if normalizedQuery == normalizedKeyword && canMatchExact {
+                    consider(
+                        SubPaneMatchCandidate(
+                            score: Self.exactIndexTermScore,
+                            snippet: rawKeyword,
+                            groupID: nil,
+                            actionURL: nil,
+                            isExactTitle: false,
+                            isPrimarySynonym: false,
+                            isCompound: false,
+                            priority: 2,
+                            textLength: normalizedKeyword.count
+                        )
+                    )
+                } else if normalizedQuery.count >= Self.minimumPartialQueryLength,
+                          normalizedKeyword.hasPrefix(normalizedQuery)
+                {
+                    consider(
+                        SubPaneMatchCandidate(
+                            score: Self.prefixIndexTermScore,
+                            snippet: rawKeyword,
+                            groupID: nil,
+                            actionURL: nil,
+                            isExactTitle: false,
+                            isPrimarySynonym: false,
+                            isCompound: false,
+                            priority: 1,
+                            textLength: normalizedKeyword.count
+                        )
+                    )
+                }
             }
         }
 
@@ -713,24 +1253,37 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
         return false
     }
 
-    private func allQueryTokensMatchKeyword(_ queryTokens: [String], keywordTokens: [String]) -> Bool {
-        guard !keywordTokens.isEmpty else { return false }
-        for qToken in queryTokens {
-            let matched = keywordTokens.contains { kToken in
-                if qToken.count < 2 {
-                    return kToken == qToken
-                }
-                return kToken.hasPrefix(qToken)
+    private func tokenMatchesAny(_ qToken: String, in targetTokens: [String]) -> Bool {
+        targetTokens.contains { tToken in
+            if qToken.count < 2 {
+                return tToken == qToken
             }
-            if !matched {
-                return false
-            }
+            return tToken.hasPrefix(qToken)
         }
-        return true
+    }
+
+    private func allQueryTokensMatch(_ queryTokens: [String], targetTokens: [String]) -> Bool {
+        guard !targetTokens.isEmpty else { return false }
+        return queryTokens.allSatisfy { tokenMatchesAny($0, in: targetTokens) }
     }
 }
 
 // MARK: - Text Normalization Helpers
+
+private func deduplicateStrings(_ raw: [String]) -> [String] {
+    var seen: Set<String> = []
+    var result: [String] = []
+    result.reserveCapacity(raw.count)
+    for entry in raw {
+        let trimmed = normalizeDisplayText(entry)
+        guard !trimmed.isEmpty else { continue }
+        let key = trimmed.lowercased()
+        if seen.insert(key).inserted {
+            result.append(trimmed)
+        }
+    }
+    return result
+}
 
 private func normalizeDisplayText(_ text: String) -> String {
     var result = String()

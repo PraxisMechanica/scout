@@ -418,6 +418,11 @@ struct SearchHUDView: View {
             return "Tab Switch  ·  ↩ Open \(launcher.displayName)  ·  Esc Hide"
         }
         let toggle = viewModel.activeShortcutLabel == "None" ? "No Shortcut" : "\(viewModel.activeShortcutLabel) Toggle"
+        if viewModel.matches.indices.contains(viewModel.selectedIndex),
+           viewModel.matches[viewModel.selectedIndex].matchSource == .systemSetting
+        {
+            return "\(toggle)  ·  Tab Switch  ·  ↩ Open  ·  ⌥↩ Copy URL  ·  Esc Hide"
+        }
         return "\(toggle)  ·  Tab Switch  ·  ↩ Open  ·  ⌘↩ Finder  ·  ⌘⇧F Spotlight  ·  ⌘Y QuickLook"
     }
 

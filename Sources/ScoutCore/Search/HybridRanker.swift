@@ -200,7 +200,7 @@ public enum HybridRanker {
                     )
                 case .systemSetting:
                     key = MergeKey(
-                        path: match.actionURL ?? match.item.path,
+                        path: match.id,
                         matchSource: .systemSetting,
                         snippet: nil
                     )
@@ -388,6 +388,14 @@ public enum HybridRanker {
         if lhs.lexicalScore != rhs.lexicalScore {
             return lhs.lexicalScore > rhs.lexicalScore
         }
+        let lIsApp = lhs.item.kind == .application
+        let rIsApp = rhs.item.kind == .application
+        if lIsApp != rIsApp {
+            return lIsApp
+        }
+        if lhs.item.modifiedAt != rhs.item.modifiedAt {
+            return lhs.item.modifiedAt > rhs.item.modifiedAt
+        }
         let lNameCount = lhs.item.name.utf8.count
         let rNameCount = rhs.item.name.utf8.count
         if lNameCount != rNameCount {
@@ -405,6 +413,14 @@ public enum HybridRanker {
         }
         if candidate.lexicalScore != existing.lexicalScore {
             return candidate.lexicalScore > existing.lexicalScore
+        }
+        let cIsApp = candidate.item.kind == .application
+        let eIsApp = existing.item.kind == .application
+        if cIsApp != eIsApp {
+            return cIsApp
+        }
+        if candidate.item.modifiedAt != existing.item.modifiedAt {
+            return candidate.item.modifiedAt > existing.item.modifiedAt
         }
         return candidate.item.name.utf8.count < existing.item.name.utf8.count
     }

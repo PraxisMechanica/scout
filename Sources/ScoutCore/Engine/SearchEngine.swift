@@ -210,24 +210,34 @@ public final class SearchEngine: @unchecked Sendable {
             matches = await primarySource.search(query: query, limit: limit)
         } else {
             let sources: [any SearchSource] = [primarySource] + extras
-            let sourceResults = await withTaskGroup(of: [SearchMatch].self) { group in
-                for source in sources {
+            let sourceResults = await withTaskGroup(of: (Int, [SearchMatch]).self) { group in
+                for (index, source) in sources.enumerated() {
                     group.addTask {
-                        await source.search(query: query, limit: limit)
+                        (index, await source.search(query: query, limit: limit))
                     }
                 }
-                var collected: [[SearchMatch]] = []
-                collected.reserveCapacity(sources.count)
-                for await result in group {
-                    collected.append(result)
+                var collected: [[SearchMatch]] = Array(repeating: [], count: sources.count)
+                for await (index, result) in group {
+                    collected[index] = result
                 }
                 return collected
             }
-            matches = HybridRanker.merge(
-                sourceMatches: sourceResults,
-                limit: limit,
-                kindFilter: query.kindFilter
-            )
+            let nonEmptySources = sourceResults.filter { !$0.isEmpty }
+            if nonEmptySources.isEmpty {
+                matches = []
+            } else if nonEmptySources.count == 1 {
+                let single = nonEmptySources[0]
+                let filtered = query.kindFilter.map { filter in
+                    single.filter { $0.item.kind == filter }
+                } ?? single
+                matches = Array(filtered.prefix(max(0, limit)))
+            } else {
+                matches = HybridRanker.merge(
+                    sourceMatches: sourceResults,
+                    limit: limit,
+                    kindFilter: query.kindFilter
+                )
+            }
         }
 
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNanos) / 1_000_000.0
