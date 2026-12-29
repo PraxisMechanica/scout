@@ -4,16 +4,16 @@ struct SettingsView: View {
     @ObservedObject var viewModel: SearchViewModel
     @ObservedObject var settings: ScoutSettings
 
-    private var replaceSpotlightBinding: Binding<Bool> {
+    private var useCmdSpaceBinding: Binding<Bool> {
         Binding(
-            get: { settings.replaceSpotlightCmdSpace },
-            set: { viewModel.setReplaceSpotlightCmdSpace($0) }
+            get: { viewModel.isCmdSpaceRegistered },
+            set: { viewModel.setCmdSpaceEnabled($0) }
         )
     }
 
     private var optionSpaceBinding: Binding<Bool> {
         Binding(
-            get: { settings.shouldBindOptionSpace },
+            get: { viewModel.hotkeyState.isFallbackRegistered },
             set: { viewModel.setOptionSpaceFallback($0) }
         )
     }
@@ -25,29 +25,48 @@ struct SettingsView: View {
         )
     }
 
-    private var cmdSpaceStatusText: String {
-        viewModel.spotlightState == .availableForScout
-            ? "⌘ + Space: Scout"
-            : "⌘ + Space: Spotlight"
+    private var cmdSpaceDescription: String {
+        if viewModel.hotkeyState.ownsSpotlightDisable {
+            return settings.restoreSpotlightOnQuit
+                ? "Scout disabled Spotlight for ⌘ + Space and restores it when turned off or on quit."
+                : "Scout disabled Spotlight for ⌘ + Space and restores it only when turned off."
+        }
+        if viewModel.isCmdSpaceRegistered {
+            return "Using ⌘ + Space directly without changing Spotlight settings."
+        }
+        return "Disables Spotlight on ⌘ + Space only when turned on, or uses it directly if already disabled."
+    }
+
+    private var shortcutStatusText: String {
+        let spotlightLabel: String
+        switch viewModel.spotlightState {
+        case .enabledCmdSpace:
+            spotlightLabel = "Spotlight owns ⌘ + Space"
+        case .disabled:
+            spotlightLabel = "Spotlight disabled"
+        case .rebound:
+            spotlightLabel = "Spotlight rebound"
+        }
+        return "Active: \(viewModel.activeShortcutLabel) · \(spotlightLabel)"
     }
 
     private var cmdSpaceStatusColor: Color {
-        viewModel.spotlightState == .availableForScout ? .green : .secondary
+        viewModel.isCmdSpaceRegistered ? .green : .secondary
     }
 
     var body: some View {
         Form {
             Section("Shortcuts") {
                 VStack(alignment: .leading, spacing: 3) {
-                    Toggle("Replace Spotlight on ⌘ + Space", isOn: replaceSpotlightBinding)
-                    Text("Takes over automatically on launch and restores Spotlight when turned off.")
+                    Toggle("Use ⌘ + Space for Scout", isOn: useCmdSpaceBinding)
+                    Text(cmdSpaceDescription)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Toggle("Also bind ⌥ + Space", isOn: optionSpaceBinding)
-                    .disabled(!settings.replaceSpotlightCmdSpace)
+                    .disabled(!viewModel.isCmdSpaceRegistered)
 
                 Toggle("Restore Spotlight when Scout quits", isOn: $settings.restoreSpotlightOnQuit)
 
@@ -55,7 +74,7 @@ struct SettingsView: View {
                     Circle()
                         .fill(cmdSpaceStatusColor)
                         .frame(width: 7, height: 7)
-                    Text(cmdSpaceStatusText)
+                    Text(shortcutStatusText)
                         .font(.caption)
                         .foregroundStyle(.secondary)
 

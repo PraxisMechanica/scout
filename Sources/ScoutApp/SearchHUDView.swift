@@ -191,7 +191,9 @@ struct SearchHUDView: View {
                 Image(systemName: "command")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
-                Text("Press ⌥Space anytime, or click Use ⌘Space to replace Spotlight")
+                Text(viewModel.hotkeyState.isFallbackRegistered
+                    ? "Press ⌥Space anytime, or click Use ⌘Space to replace Spotlight"
+                    : "Click Use ⌘Space to replace Spotlight")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -415,7 +417,8 @@ struct SearchHUDView: View {
         if case let .external(launcher) = viewModel.activeTab {
             return "Tab Switch  ·  ↩ Open \(launcher.displayName)  ·  Esc Hide"
         }
-        return "Tab Switch  ·  ↩ Open  ·  ⌘↩ Finder  ·  ⌘⇧F Spotlight  ·  ⌘Y QuickLook"
+        let toggle = viewModel.activeShortcutLabel == "None" ? "No Shortcut" : "\(viewModel.activeShortcutLabel) Toggle"
+        return "\(toggle)  ·  Tab Switch  ·  ↩ Open  ·  ⌘↩ Finder  ·  ⌘⇧F Spotlight  ·  ⌘Y QuickLook"
     }
 
     private var footerRightText: String {
