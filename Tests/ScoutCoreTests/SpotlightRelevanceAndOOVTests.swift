@@ -114,64 +114,53 @@ private final class WeakBox<T: AnyObject>: @unchecked Sendable {
     }
 }
 
-private final class AtomicArray<Element: Sendable>: @unchecked Sendable {
+private final class Atomic<Value: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
-    private var storage: [Element] = []
+    private var value: Value
 
-    func append(_ element: Element) {
-        lock.lock()
-        storage.append(element)
-        lock.unlock()
-    }
-
-    func snapshot() -> [Element] {
-        lock.lock()
-        defer { lock.unlock() }
-        return storage
-    }
-}
-
-private final class AtomicFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Bool
-
-    init(_ initialValue: Bool = false) {
+    init(_ initialValue: Value) {
         self.value = initialValue
     }
 
-    func set(_ newValue: Bool) {
+    func get() -> Value {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: Value) {
         lock.lock()
         value = newValue
         lock.unlock()
     }
 
-    func get() -> Bool {
+    @discardableResult
+    func mutate<R>(_ body: (inout Value) -> R) -> R {
         lock.lock()
         defer { lock.unlock() }
-        return value
+        return body(&value)
     }
 }
 
-private final class AtomicInt: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Int
-
-    init(_ initialValue: Int = 0) {
-        self.value = initialValue
-    }
-
-    func increment() -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        value += 1
-        return value
-    }
-
-    func get() -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
-    }
+@MainActor
+private func makeQuerySession(
+    query: String,
+    predicate: NSPredicate,
+    limit: Int = 25,
+    isFromFilenameQuery: Bool = false,
+    timeout: TimeInterval = 5.0,
+    home: String = "/Users/test",
+    stub: StubMetadataQuery? = nil
+) -> NSMetadataSpotlightBackend.QuerySession {
+    NSMetadataSpotlightBackend.QuerySession(
+        query: ParsedQuery(query),
+        predicate: predicate,
+        limit: limit,
+        isFromFilenameQuery: isFromFilenameQuery,
+        timeoutSeconds: timeout,
+        homeDirectory: home,
+        queryFactory: { [weak stub] in stub ?? StubMetadataQuery(items: [], startResult: false) }
+    )
 }
 
 private struct StubStatusSpotlightBackend: SpotlightMetadataBackend {
@@ -519,15 +508,7 @@ struct SpotlightRelevanceAndOOVTests {
             )
         }
         let noiseQuery = StubMetadataQuery(items: allNoise, startResult: true)
-        let session = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("target"),
-            predicate: predicate,
-            limit: 25,
-            isFromFilenameQuery: true,
-            timeoutSeconds: 5.0,
-            homeDirectory: syntheticHome,
-            queryFactory: { noiseQuery }
-        )
+        let session = makeQuerySession(query: "target", predicate: predicate, isFromFilenameQuery: true, home: syntheticHome, stub: noiseQuery)
         let response = await withCheckedContinuation { continuation in
             let attached = session.attach(continuation: continuation)
             #expect(attached)
@@ -558,15 +539,7 @@ struct SpotlightRelevanceAndOOVTests {
             startResult: true,
             itemsRevealedOnStop: [flushedItem]
         )
-        let session = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("flushed"),
-            predicate: predicate,
-            limit: 25,
-            isFromFilenameQuery: true,
-            timeoutSeconds: 5.0,
-            homeDirectory: syntheticHome,
-            queryFactory: { stubQuery }
-        )
+        let session = makeQuerySession(query: "flushed", predicate: predicate, isFromFilenameQuery: true, home: syntheticHome, stub: stubQuery)
 
         let response = await withCheckedContinuation { continuation in
             let attached = session.attach(continuation: continuation)
@@ -607,15 +580,7 @@ struct SpotlightRelevanceAndOOVTests {
 
         // (a) Replacing 100 accepted rows with 100 noise rows before the check must NOT complete early.
         let replaceStub = StubMetadataQuery(items: acceptedItems, startResult: true)
-        let replaceSession = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("privacy"),
-            predicate: predicate,
-            limit: 25,
-            isFromFilenameQuery: true,
-            timeoutSeconds: 5.0,
-            homeDirectory: syntheticHome,
-            queryFactory: { replaceStub }
-        )
+        let replaceSession = makeQuerySession(query: "privacy", predicate: predicate, isFromFilenameQuery: true, home: syntheticHome, stub: replaceStub)
         let replaceResponse = await withCheckedContinuation { continuation in
             let attached = replaceSession.attach(continuation: continuation)
             #expect(attached)
@@ -647,15 +612,7 @@ struct SpotlightRelevanceAndOOVTests {
             )
         }
         let prependStub = StubMetadataQuery(items: initialNoise, startResult: true)
-        let prependSession = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("privacy"),
-            predicate: predicate,
-            limit: 25,
-            isFromFilenameQuery: true,
-            timeoutSeconds: 5.0,
-            homeDirectory: syntheticHome,
-            queryFactory: { prependStub }
-        )
+        let prependSession = makeQuerySession(query: "privacy", predicate: predicate, isFromFilenameQuery: true, home: syntheticHome, stub: prependStub)
         let prependResponse = await withCheckedContinuation { continuation in
             let attached = prependSession.attach(continuation: continuation)
             #expect(attached)
@@ -697,15 +654,7 @@ struct SpotlightRelevanceAndOOVTests {
 
         // 1. Threshold hit on 10,000-row batch must stop scanning right at 100 (NOT 10,000).
         let thresholdStub = StubMetadataQuery(items: validBatch, startResult: true)
-        let thresholdSession = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("item"),
-            predicate: predicate,
-            limit: 25,
-            isFromFilenameQuery: true,
-            timeoutSeconds: 5.0,
-            homeDirectory: syntheticHome,
-            queryFactory: { thresholdStub }
-        )
+        let thresholdSession = makeQuerySession(query: "item", predicate: predicate, isFromFilenameQuery: true, home: syntheticHome, stub: thresholdStub)
         let thresholdResponse = await withCheckedContinuation { continuation in
             let attached = thresholdSession.attach(continuation: continuation)
             #expect(attached)
@@ -752,17 +701,7 @@ struct SpotlightRelevanceAndOOVTests {
                 }
             )
             let weakQuery = WeakBox(stub)
-            let session = NSMetadataSpotlightBackend.QuerySession(
-                query: ParsedQuery("item"),
-                predicate: predicate,
-                limit: 25,
-                isFromFilenameQuery: true,
-                timeoutSeconds: 5.0,
-                homeDirectory: syntheticHome,
-                queryFactory: { [weak stub] in
-                    stub ?? StubMetadataQuery(items: [], startResult: false)
-                }
-            )
+            let session = makeQuerySession(query: "item", predicate: predicate, isFromFilenameQuery: true, home: syntheticHome, stub: stub)
             sessionBox.value = session
             let response = await withCheckedContinuation { continuation in
                 let attached = session.attach(continuation: continuation)
@@ -810,17 +749,7 @@ struct SpotlightRelevanceAndOOVTests {
             )
         }
         let progressStub = StubMetadataQuery(items: validItems, startResult: true)
-        let progressSession = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("cb"),
-            predicate: predicate,
-            limit: 25,
-            isFromFilenameQuery: true,
-            timeoutSeconds: 2.0,
-            homeDirectory: syntheticHome,
-            queryFactory: { [weak progressStub] in
-                progressStub ?? StubMetadataQuery(items: [], startResult: false)
-            }
-        )
+        let progressSession = makeQuerySession(query: "cb", predicate: predicate, isFromFilenameQuery: true, timeout: 2.0, home: syntheticHome, stub: progressStub)
         let progressWatchdog = DispatchWorkItem { [weak progressSession] in
             #expect(Bool(false), "Progress callback did not complete within 1.5s")
             progressSession?.cancel()
@@ -853,17 +782,7 @@ struct SpotlightRelevanceAndOOVTests {
             ]
         )
         let finishStub = StubMetadataQuery(items: [finishedItem], startResult: true)
-        let finishSession = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("cb"),
-            predicate: predicate,
-            limit: 25,
-            isFromFilenameQuery: true,
-            timeoutSeconds: 2.0,
-            homeDirectory: syntheticHome,
-            queryFactory: { [weak finishStub] in
-                finishStub ?? StubMetadataQuery(items: [], startResult: false)
-            }
-        )
+        let finishSession = makeQuerySession(query: "cb", predicate: predicate, isFromFilenameQuery: true, timeout: 2.0, home: syntheticHome, stub: finishStub)
         let finishWatchdog = DispatchWorkItem { [weak finishSession] in
             #expect(Bool(false), "DidFinishGathering callback did not complete within 1.5s")
             finishSession?.cancel()
@@ -900,17 +819,7 @@ struct SpotlightRelevanceAndOOVTests {
             startResult: true,
             itemsRevealedOnStop: [flushedItem]
         )
-        let timeoutSession = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("cb"),
-            predicate: predicate,
-            limit: 25,
-            isFromFilenameQuery: true,
-            timeoutSeconds: 0.08,
-            homeDirectory: syntheticHome,
-            queryFactory: { [weak timeoutStub] in
-                timeoutStub ?? StubMetadataQuery(items: [], startResult: false)
-            }
-        )
+        let timeoutSession = makeQuerySession(query: "cb", predicate: predicate, isFromFilenameQuery: true, timeout: 0.08, home: syntheticHome, stub: timeoutStub)
         let timeoutWatchdog = DispatchWorkItem { [weak timeoutSession] in
             #expect(Bool(false), "Timeout callback did not complete within 1.5s")
             timeoutSession?.cancel()
@@ -950,17 +859,7 @@ struct SpotlightRelevanceAndOOVTests {
             startResult: true,
             itemsRevealedOnStop: []
         )
-        let session = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("gone"),
-            predicate: predicate,
-            limit: 25,
-            isFromFilenameQuery: true,
-            timeoutSeconds: 2.0,
-            homeDirectory: syntheticHome,
-            queryFactory: { [weak removingStub] in
-                removingStub ?? StubMetadataQuery(items: [], startResult: false)
-            }
-        )
+        let session = makeQuerySession(query: "gone", predicate: predicate, isFromFilenameQuery: true, timeout: 2.0, home: syntheticHome, stub: removingStub)
 
         let response = await withCheckedContinuation { continuation in
             let attached = session.attach(continuation: continuation)
@@ -1004,17 +903,7 @@ struct SpotlightRelevanceAndOOVTests {
             )
         }
         let stub = StubMetadataQuery(items: noiseItems, startResult: true)
-        let session = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("late"),
-            predicate: predicate,
-            limit: 25,
-            isFromFilenameQuery: true,
-            timeoutSeconds: 1.5,
-            homeDirectory: syntheticHome,
-            queryFactory: { [weak stub] in
-                stub ?? StubMetadataQuery(items: [], startResult: false)
-            }
-        )
+        let session = makeQuerySession(query: "late", predicate: predicate, isFromFilenameQuery: true, timeout: 1.5, home: syntheticHome, stub: stub)
 
         let watchdog = DispatchWorkItem { [weak session] in
             #expect(Bool(false), "Trailing-edge progress throttle did not complete within 2.0s")
@@ -1078,10 +967,10 @@ struct SpotlightRelevanceAndOOVTests {
             actionURL: "x-apple.systempreferences:com.apple.BluetoothSettings"
         )
 
-        let settingsFinished = AtomicFlag(false)
-        let contentFinished = AtomicFlag(false)
-        let emittedFilenameOnlyBeforeContent = AtomicFlag(false)
-        let updates = AtomicArray<SpotlightStreamUpdate>()
+        let settingsFinished = Atomic(false)
+        let contentFinished = Atomic(false)
+        let emittedFilenameOnlyBeforeContent = Atomic(false)
+        let updates = Atomic<[SpotlightStreamUpdate]>([])
 
         let backend = NSMetadataSpotlightBackend(timeoutSeconds: 2.0) { _, _, _, isFromFilenameQuery in
             if isFromFilenameQuery {
@@ -1109,7 +998,7 @@ struct SpotlightRelevanceAndOOVTests {
                 )
             },
             onUpdate: { update in
-                if updates.snapshot().isEmpty
+                if updates.get().isEmpty
                     && !contentFinished.get()
                     && !settingsFinished.get()
                     && !update.isFinal
@@ -1117,11 +1006,11 @@ struct SpotlightRelevanceAndOOVTests {
                 {
                     emittedFilenameOnlyBeforeContent.set(true)
                 }
-                updates.append(update)
+                updates.mutate { $0.append(update) }
             }
         )
 
-        let recorded = updates.snapshot()
+        let recorded = updates.get()
         #expect(emittedFilenameOnlyBeforeContent.get())
         let finalUpdate = recorded.last
         #expect(finalUpdate?.isFinal == true)
@@ -1151,7 +1040,7 @@ struct SpotlightRelevanceAndOOVTests {
             score: 600,
             matchSource: .systemSetting
         )
-        let updates = AtomicArray<SpotlightStreamUpdate>()
+        let updates = Atomic<[SpotlightStreamUpdate]>([])
 
         let streamTask = Task { @MainActor in
             await SpotlightTabCoordinator.stream(
@@ -1168,17 +1057,17 @@ struct SpotlightRelevanceAndOOVTests {
                     return SpotlightSearchResponse(matches: [fnMatch], status: .complete)
                 },
                 onUpdate: { update in
-                    updates.append(update)
+                    updates.mutate { $0.append(update) }
                 }
             )
         }
 
         try? await Task.sleep(nanoseconds: 60_000_000)
         streamTask.cancel()
-        let countAtCancel = updates.snapshot().count
+        let countAtCancel = updates.get().count
         try? await Task.sleep(nanoseconds: 220_000_000)
         await streamTask.value
-        #expect(updates.snapshot().count == countAtCancel)
+        #expect(updates.get().count == countAtCancel)
     }
 
     @Test("QuerySession elapsed-floor retry completes early after a single pre-floor progress notification")
@@ -1197,17 +1086,7 @@ struct SpotlightRelevanceAndOOVTests {
             )
         }
         let stub = StubMetadataQuery(items: validItems, startResult: true)
-        let session = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("floor"),
-            predicate: predicate,
-            limit: 25,
-            isFromFilenameQuery: true,
-            timeoutSeconds: 2.0,
-            homeDirectory: syntheticHome,
-            queryFactory: { [weak stub] in
-                stub ?? StubMetadataQuery(items: [], startResult: false)
-            }
-        )
+        let session = makeQuerySession(query: "floor", predicate: predicate, isFromFilenameQuery: true, timeout: 2.0, home: syntheticHome, stub: stub)
         let watchdog = DispatchWorkItem { [weak session] in
             #expect(Bool(false), "Elapsed-floor trailing retry did not fire within 1.5s")
             session?.cancel()
@@ -1273,17 +1152,7 @@ struct SpotlightRelevanceAndOOVTests {
             }
         )
         shrinkStubRef = shrinkStub
-        let shrinkSession = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("snap"),
-            predicate: predicate,
-            limit: 25,
-            isFromFilenameQuery: true,
-            timeoutSeconds: 0.2,
-            homeDirectory: syntheticHome,
-            queryFactory: { [weak shrinkStub] in
-                shrinkStub ?? StubMetadataQuery(items: [], startResult: false)
-            }
-        )
+        let shrinkSession = makeQuerySession(query: "snap", predicate: predicate, isFromFilenameQuery: true, timeout: 0.2, home: syntheticHome, stub: shrinkStub)
         let shrinkWatchdog = DispatchWorkItem { [weak shrinkSession] in
             #expect(Bool(false), "Shrink snapshot session did not complete within 2.0s")
             shrinkSession?.cancel()
@@ -1322,17 +1191,7 @@ struct SpotlightRelevanceAndOOVTests {
             }
         )
         mixedStubRef = mixedStub
-        let mixedSession = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("snap"),
-            predicate: predicate,
-            limit: 25,
-            isFromFilenameQuery: true,
-            timeoutSeconds: 1.5,
-            homeDirectory: syntheticHome,
-            queryFactory: { [weak mixedStub] in
-                mixedStub ?? StubMetadataQuery(items: [], startResult: false)
-            }
-        )
+        let mixedSession = makeQuerySession(query: "snap", predicate: predicate, isFromFilenameQuery: true, timeout: 1.5, home: syntheticHome, stub: mixedStub)
         let mixedWatchdog = DispatchWorkItem { [weak mixedSession] in
             #expect(Bool(false), "Mixed snapshot session did not complete within 2.0s")
             mixedSession?.cancel()
@@ -1379,17 +1238,7 @@ struct SpotlightRelevanceAndOOVTests {
         )
 
         let fnStub = StubMetadataQuery(items: [aliasItem], startResult: true)
-        let fnSession = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("cafe"),
-            predicate: predicate,
-            limit: 10,
-            isFromFilenameQuery: true,
-            timeoutSeconds: 1.5,
-            homeDirectory: syntheticHome,
-            queryFactory: { [weak fnStub] in
-                fnStub ?? StubMetadataQuery(items: [], startResult: false)
-            }
-        )
+        let fnSession = makeQuerySession(query: "cafe", predicate: predicate, limit: 10, isFromFilenameQuery: true, timeout: 1.5, home: syntheticHome, stub: fnStub)
         let fnResponse = await withCheckedContinuation { continuation in
             let attached = fnSession.attach(continuation: continuation)
             #expect(attached)
@@ -1403,17 +1252,7 @@ struct SpotlightRelevanceAndOOVTests {
         #expect(fnStub.disableUpdatesCount == fnStub.enableUpdatesCount)
 
         let ctStub = StubMetadataQuery(items: [aliasItem], startResult: true)
-        let ctSession = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("cafe"),
-            predicate: predicate,
-            limit: 10,
-            isFromFilenameQuery: false,
-            timeoutSeconds: 1.5,
-            homeDirectory: syntheticHome,
-            queryFactory: { [weak ctStub] in
-                ctStub ?? StubMetadataQuery(items: [], startResult: false)
-            }
-        )
+        let ctSession = makeQuerySession(query: "cafe", predicate: predicate, limit: 10, timeout: 1.5, home: syntheticHome, stub: ctStub)
         let ctResponse = await withCheckedContinuation { continuation in
             let attached = ctSession.attach(continuation: continuation)
             #expect(attached)
@@ -1446,17 +1285,7 @@ struct SpotlightRelevanceAndOOVTests {
 
         // 1. Extraction scan yields between chunks so queued cancellation stops early.
         let extractStub = StubMetadataQuery(items: buildNoise, startResult: true)
-        let extractSession = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("build"),
-            predicate: predicate,
-            limit: 25,
-            isFromFilenameQuery: true,
-            timeoutSeconds: 5.0,
-            homeDirectory: syntheticHome,
-            queryFactory: { [weak extractStub] in
-                extractStub ?? StubMetadataQuery(items: [], startResult: false)
-            }
-        )
+        let extractSession = makeQuerySession(query: "build", predicate: predicate, isFromFilenameQuery: true, home: syntheticHome, stub: extractStub)
 
         let clock = ContinuousClock()
         var cancelLatencyMs = Double.infinity
@@ -1481,17 +1310,7 @@ struct SpotlightRelevanceAndOOVTests {
 
         // 2. Progress scan also yields between chunks so queued cancellation stops early.
         let progressStub = StubMetadataQuery(items: buildNoise, startResult: true)
-        let progressSession = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("build"),
-            predicate: predicate,
-            limit: 25,
-            isFromFilenameQuery: true,
-            timeoutSeconds: 5.0,
-            homeDirectory: syntheticHome,
-            queryFactory: { [weak progressStub] in
-                progressStub ?? StubMetadataQuery(items: [], startResult: false)
-            }
-        )
+        let progressSession = makeQuerySession(query: "build", predicate: predicate, isFromFilenameQuery: true, home: syntheticHome, stub: progressStub)
         var progressCancelMs = Double.infinity
         let progressResponse = await withCheckedContinuation { continuation in
             let attached = progressSession.attach(continuation: continuation)
@@ -1747,7 +1566,7 @@ struct SpotlightRelevanceAndOOVTests {
             lexicalScore: 360,
             matchSource: .filename
         )
-        let filenameDone = AtomicFlag(false)
+        let filenameDone = Atomic(false)
 
         let backend = NSMetadataSpotlightBackend(timeoutSeconds: 5.0) { _, _, _, isFromFilenameQuery in
             if isFromFilenameQuery {
@@ -1792,8 +1611,8 @@ struct SpotlightRelevanceAndOOVTests {
             snippet: "Matched in file content",
             matchSource: .fileContent
         )
-        let contentFinished = AtomicFlag(false)
-        let partialDeliveredBeforeContent = AtomicFlag(false)
+        let contentFinished = Atomic(false)
+        let partialDeliveredBeforeContent = Atomic(false)
 
         let backend = NSMetadataSpotlightBackend(timeoutSeconds: 5.0) { _, _, _, isFromFilenameQuery in
             if isFromFilenameQuery {
@@ -1900,9 +1719,9 @@ struct SpotlightRelevanceAndOOVTests {
         )
 
         // 5. settings:bluetooth skips metadata queries completely -> .skipped, never mds.
-        let queryRunCount = AtomicInt(0)
+        let queryRunCount = Atomic(0)
         let skippingBackend = NSMetadataSpotlightBackend(timeoutSeconds: 5.0) { _, _, _, _ in
-            _ = queryRunCount.increment()
+            queryRunCount.mutate { $0 += 1 }
             return SpotlightSearchResponse(matches: [], status: .complete)
         }
         let skippedResponse = await skippingBackend.searchWithStatus(
@@ -2136,13 +1955,7 @@ struct SpotlightRelevanceAndOOVTests {
         let predicate = try #require(NSMetadataSpotlightBackend.buildFilenamePredicate(for: ParsedQuery("privacy")))
 
         // 1. Pre-attach cancellation must not leak the continuation and must return .cancelled.
-        let preCancelSession = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("privacy"),
-            predicate: predicate,
-            limit: 25,
-            timeoutSeconds: 1.0,
-            homeDirectory: "/Users/test"
-        )
+        let preCancelSession = makeQuerySession(query: "privacy", predicate: predicate, timeout: 1.0)
         preCancelSession.cancel()
         var attachedBeforeCancel = true
         let preCancelResponse = await withCheckedContinuation { continuation in
@@ -2155,14 +1968,7 @@ struct SpotlightRelevanceAndOOVTests {
         // 2. Gathering cancellation resumes once with .cancelled and tears down query (stop called exactly once
         // strictly from cancellation, BEFORE any separate late completion call).
         let gatheringStub = StubMetadataQuery(items: [], startResult: true)
-        let gatheringSession = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("privacy"),
-            predicate: predicate,
-            limit: 25,
-            timeoutSeconds: 5.0,
-            homeDirectory: "/Users/test",
-            queryFactory: { gatheringStub }
-        )
+        let gatheringSession = makeQuerySession(query: "privacy", predicate: predicate, stub: gatheringStub)
         let gatheringResponse = await withCheckedContinuation { continuation in
             let attached = gatheringSession.attach(continuation: continuation)
             #expect(attached)
@@ -2182,14 +1988,7 @@ struct SpotlightRelevanceAndOOVTests {
 
         // 3. Double completeOnMainActor resumes exactly once with the first status.
         let doubleCompleteStub = StubMetadataQuery(items: [], startResult: true)
-        let doubleCompleteSession = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("privacy"),
-            predicate: predicate,
-            limit: 25,
-            timeoutSeconds: 5.0,
-            homeDirectory: "/Users/test",
-            queryFactory: { doubleCompleteStub }
-        )
+        let doubleCompleteSession = makeQuerySession(query: "privacy", predicate: predicate, stub: doubleCompleteStub)
         let doubleCompleteResponse = await withCheckedContinuation { continuation in
             let attached = doubleCompleteSession.attach(continuation: continuation)
             #expect(attached)
@@ -2202,14 +2001,7 @@ struct SpotlightRelevanceAndOOVTests {
 
         // 4. mdQuery.start() returning false reports .unavailable instead of empty .complete.
         let failingStub = StubMetadataQuery(items: [], startResult: false)
-        let failingSession = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("privacy"),
-            predicate: predicate,
-            limit: 25,
-            timeoutSeconds: 5.0,
-            homeDirectory: "/Users/test",
-            queryFactory: { failingStub }
-        )
+        let failingSession = makeQuerySession(query: "privacy", predicate: predicate, stub: failingStub)
         let failingResponse = await withCheckedContinuation { continuation in
             let attached = failingSession.attach(continuation: continuation)
             #expect(attached)
@@ -2236,14 +2028,7 @@ struct SpotlightRelevanceAndOOVTests {
             )
         }
         let stubQuery = StubMetadataQuery(items: noiseItems, startResult: true)
-        let session = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("privacy"),
-            predicate: predicate,
-            limit: 25,
-            timeoutSeconds: 5.0,
-            homeDirectory: syntheticHome,
-            queryFactory: { stubQuery }
-        )
+        let session = makeQuerySession(query: "privacy", predicate: predicate, home: syntheticHome, stub: stubQuery)
 
         let response = await withCheckedContinuation { continuation in
             let attached = session.attach(continuation: continuation)
@@ -2279,14 +2064,7 @@ struct SpotlightRelevanceAndOOVTests {
             )
         }
         let stubQuery = StubMetadataQuery(items: validItems, startResult: true)
-        let session = NSMetadataSpotlightBackend.QuerySession(
-            query: ParsedQuery("privacy"),
-            predicate: predicate,
-            limit: 25,
-            timeoutSeconds: 5.0,
-            homeDirectory: syntheticHome,
-            queryFactory: { stubQuery }
-        )
+        let session = makeQuerySession(query: "privacy", predicate: predicate, home: syntheticHome, stub: stubQuery)
 
         let response = await withCheckedContinuation { continuation in
             let attached = session.attach(continuation: continuation)
