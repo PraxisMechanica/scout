@@ -307,24 +307,37 @@ struct SearchHUDView: View {
             .frame(height: SearchHUDLayout.emptyStateHeight)
     }
 
-    @ViewBuilder
     private var spotlightStatusView: some View {
-        HStack(spacing: 8) {
+        let message: String = {
+            if viewModel.isSearchingSpotlight {
+                return viewModel.spotlightBackendStatus == .skipped
+                    ? "Searching System Settings…"
+                    : "Searching macOS Spotlight…"
+            }
+            if trimmedQuery.isEmpty {
+                return "Type to search macOS Spotlight index (files, contents, Mail)"
+            }
+            switch viewModel.spotlightBackendStatus {
+            case .unavailable, .partialUnavailable:
+                return "Spotlight metadata unavailable — press ⌘⇧F to search in Finder"
+            case .timedOut, .partialTimeout:
+                return "Spotlight timed out — press ⌘⇧F to search in Finder"
+            case .partialLimit:
+                return "Spotlight returned incomplete results — try a more specific query"
+            case .skipped:
+                return "No matching System Settings"
+            case .complete, .cancelled:
+                return "No Spotlight matches — press ⌘⇧F to search in Finder"
+            }
+        }()
+        return HStack(spacing: 8) {
             if viewModel.isSearchingSpotlight {
                 ProgressView()
                     .controlSize(.small)
-                Text("Searching macOS Spotlight…")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-            } else if trimmedQuery.isEmpty {
-                Text("Type to search macOS Spotlight index (files, contents, Mail)")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-            } else {
-                Text("No Spotlight matches — press ⌘⇧F to search in Finder")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
             }
+            Text(message)
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity)
         .frame(height: SearchHUDLayout.emptyStateHeight)
@@ -432,19 +445,13 @@ struct SearchHUDView: View {
         }
 
         if viewModel.activeTab == .spotlight {
-            if viewModel.isSearchingSpotlight {
-                return "Searching · mds"
-            }
-            if !trimmedQuery.isEmpty {
-                let formattedMs = String(format: "%.1f ms", viewModel.elapsedMilliseconds)
-                let count = viewModel.matches.count
-                let hitLabel = count == 1 ? "1 hit" : "\(count) hits"
-                let isSettingsOnly = !viewModel.matches.isEmpty
-                    && viewModel.matches.allSatisfy { $0.matchSource == .systemSetting }
-                let sourceLabel = isSettingsOnly ? "settings" : "mds"
-                return "\(hitLabel) · \(formattedMs) · \(sourceLabel)"
-            }
-            return "mds"
+            return SpotlightFooterFormatter.rightText(
+                matches: viewModel.matches,
+                elapsedMilliseconds: viewModel.elapsedMilliseconds,
+                status: viewModel.spotlightBackendStatus,
+                isSearching: viewModel.isSearchingSpotlight,
+                hasQuery: !trimmedQuery.isEmpty
+            )
         }
 
         if !trimmedQuery.isEmpty {
