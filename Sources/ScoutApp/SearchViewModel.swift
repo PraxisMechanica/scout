@@ -555,9 +555,17 @@ final class SearchViewModel: ObservableObject {
                     let resolvedSettings = await settingsHits
                     let resolvedSpotlight = await spotlightHits
                     if resolvedSettings.isEmpty {
-                        results = Array(resolvedSpotlight.prefix(25))
+                        results = HybridRanker.deduplicatePreservingOrder(
+                            resolvedSpotlight,
+                            limit: 25,
+                            kindFilter: parsed.kindFilter
+                        )
                     } else if resolvedSpotlight.isEmpty {
-                        results = Array(resolvedSettings.prefix(25))
+                        results = HybridRanker.deduplicatePreservingOrder(
+                            resolvedSettings,
+                            limit: 25,
+                            kindFilter: parsed.kindFilter
+                        )
                     } else {
                         results = HybridRanker.merge(
                             sourceMatches: [resolvedSettings, resolvedSpotlight],
@@ -566,7 +574,11 @@ final class SearchViewModel: ObservableObject {
                         )
                     }
                 } else {
-                    results = Array((await spotlightSource.search(query: parsed, limit: 25)).prefix(25))
+                    results = HybridRanker.deduplicatePreservingOrder(
+                        await spotlightSource.search(query: parsed, limit: 25),
+                        limit: 25,
+                        kindFilter: parsed.kindFilter
+                    )
                 }
                 let duration = start.duration(to: clock.now)
                 let elapsedMs = Double(duration.components.seconds) * 1_000.0

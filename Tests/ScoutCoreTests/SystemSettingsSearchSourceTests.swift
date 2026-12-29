@@ -137,12 +137,15 @@ struct SystemSettingsSearchSourceTests {
             #expect(response.matches[gameCenterRank].score <= 440.0)
         }
 
-        // Record 7 unrelated selections of Spotlight and confirm its incidental "privacy"
-        // hit stays strictly below privacy-and-operational-controls.md.
-        let spotlightTop = try #require((await engine.search("spotlight", limit: 5)).matches.first)
-        #expect(spotlightTop.item.name == "Spotlight")
+        // Record 7 selections of Spotlight and 8 selections of Screen Time for "privacy"
+        // (matching the actual query prefix so removing the incidental cap immediately breaks rank/cap assertions).
+        let spotlightPrivacy = try #require(response.matches.first { $0.item.name == "Spotlight" })
         for _ in 0..<7 {
-            engine.recordSelection(query: "spotlight", match: spotlightTop)
+            engine.recordSelection(query: "privacy", match: spotlightPrivacy)
+        }
+        let screenTimePrivacy = try #require(response.matches.first { $0.item.name == "Screen Time" })
+        for _ in 0..<8 {
+            engine.recordSelection(query: "privacy", match: screenTimePrivacy)
         }
 
         let afterBoost = await engine.search("privacy", limit: 30)
@@ -150,8 +153,35 @@ struct SystemSettingsSearchSourceTests {
         #expect(afterNames[0] == "Privacy & Security")
         let afterFileRank = try #require(afterNames.firstIndex(of: "privacy-and-operational-controls.md"))
         let afterSpotlightRank = try #require(afterNames.firstIndex(of: "Spotlight"))
+        let afterScreenTimeRank = try #require(afterNames.firstIndex(of: "Screen Time"))
         #expect(afterFileRank < afterSpotlightRank)
+        #expect(afterFileRank < afterScreenTimeRank)
+        #expect(afterBoost.matches[afterSpotlightRank].frecencyScore > 0)
         #expect(afterBoost.matches[afterSpotlightRank].frecencyScore <= 60.0)
+        #expect(afterBoost.matches[afterScreenTimeRank].frecencyScore > 0)
+        #expect(afterBoost.matches[afterScreenTimeRank].frecencyScore <= 60.0)
+        #expect(afterBoost.matches[afterScreenTimeRank].score < afterBoost.matches[afterFileRank].score)
+        #expect(afterBoost.matches[afterSpotlightRank].score < afterBoost.matches[afterFileRank].score)
+
+        // Record 4 selections of Privacy & Security (System Services incidental multi-token match)
+        // for "time zone" and confirm Date & Time exact sub-pane title stays #1.
+        let tzBefore = await engine.search("time zone", limit: 15)
+        #expect(tzBefore.matches.first?.item.name == "Date & Time")
+        let systemServices = try #require(tzBefore.matches.first {
+            $0.id == "setting:com.apple.settings.PrivacySecurity.extension:Privacy_SystemServices"
+        })
+        for _ in 0..<4 {
+            engine.recordSelection(query: "time zone", match: systemServices)
+        }
+
+        let tzAfter = await engine.search("time zone", limit: 15)
+        #expect(tzAfter.matches.first?.item.name == "Date & Time")
+        let sysAfter = try #require(tzAfter.matches.first {
+            $0.id == "setting:com.apple.settings.PrivacySecurity.extension:Privacy_SystemServices"
+        })
+        #expect(sysAfter.frecencyScore > 0)
+        #expect(sysAfter.frecencyScore <= 60.0)
+        #expect(sysAfter.score < tzAfter.matches[0].score)
     }
 
     @Test("H6 live catalog: security beats competing SECURITY.md and security_policy.pdf with vectors enabled")
@@ -217,11 +247,21 @@ struct SystemSettingsSearchSourceTests {
         #expect(calTop.item.name == "Calculator.app" || calTop.item.name == "Calendar.app")
         #expect(!calMatches.contains { $0.matchSource == .systemSetting })
 
-        // Verify 3-char "mic" and "cam" do not surface incidental index-bag matches.
-        let micMatches = (await engine.search("mic", limit: 10)).matches
-        #expect(!micMatches.contains { $0.item.name == "Siri" })
-        let camMatches = (await engine.search("cam", limit: 10)).matches
-        #expect(!camMatches.contains { $0.item.name == "Classroom" })
+        // Verify 3-char "mic" and "cam" do not surface incidental System Settings index-bag matches.
+        let micMatches = (await engine.search("mic", limit: 50)).matches
+        #expect(micMatches.filter { $0.matchSource == .systemSetting }.isEmpty)
+        let camMatches = (await engine.search("cam", limit: 50)).matches
+        #expect(camMatches.filter { $0.matchSource == .systemSetting }.isEmpty)
+        let micSettingsOnly = (await engine.search("settings:mic", limit: 50)).matches
+        #expect(!micSettingsOnly.contains { $0.item.name == "Siri" })
+        let camSettingsOnly = (await engine.search("settings:cam", limit: 50)).matches
+        #expect(!camSettingsOnly.contains { $0.item.name == "Classroom" })
+        // Verify full queries still resolve to the right Settings panes.
+        let microphoneTop = try #require((await engine.search("settings:microphone", limit: 10)).matches.first)
+        #expect(microphoneTop.matchSource == .systemSetting)
+        let cameraTop = try #require((await engine.search("settings:camera", limit: 10)).matches.first)
+        #expect(cameraTop.item.name == "Privacy & Security")
+        #expect(cameraTop.actionURL == "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")
     }
 
     @Test("M4 live catalog: sub-pane destinations resolve to exact Privacy anchors")
@@ -245,6 +285,28 @@ struct SystemSettingsSearchSourceTests {
         #expect(locSvcTop.item.name == "Privacy & Security")
         #expect(locSvcTop.actionURL == "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices")
         #expect(locSvcTop.id == "setting:com.apple.settings.PrivacySecurity.extension:Privacy_LocationServices")
+
+        // Verify equal-score alias tie-breaking picks Privacy_ScreenCapture over Privacy_RemoteDesktop.
+        let screenCapTop = try #require((await engine.search("settings:screen capture", limit: 10)).matches.first)
+        #expect(screenCapTop.item.name == "Privacy & Security")
+        #expect(screenCapTop.snippet == "Screen Recording")
+        #expect(screenCapTop.actionURL == "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+        #expect(screenCapTop.id == "setting:com.apple.settings.PrivacySecurity.extension:Privacy_ScreenCapture")
+
+        let privacyScreenCapTop = try #require((await engine.search("settings:privacy screen capture", limit: 10)).matches.first)
+        #expect(privacyScreenCapTop.actionURL == "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+        #expect(privacyScreenCapTop.id == "setting:com.apple.settings.PrivacySecurity.extension:Privacy_ScreenCapture")
+
+        // Confirm the native English Privacy_AllFiles .searchTerms entry is loaded alongside the curated alias.
+        let privacyPane = try #require(liveCatalog.loadPanes().first {
+            $0.bundleID == "com.apple.settings.PrivacySecurity.extension"
+        })
+        let hasNativeFDA = privacyPane.subPanes.contains { sub in
+            sub.groupID == "Privacy_AllFiles"
+                && !sub.isCurated
+                && sub.indexTerms.contains { $0.localizedCaseInsensitiveContains("full disk access") }
+        }
+        #expect(hasNativeFDA)
     }
 
     @Test("M5: sub-pane selection history is isolated by match.id and parses array legacyBundleIdentifier")
@@ -260,6 +322,10 @@ struct SystemSettingsSearchSourceTests {
         #expect(fda.actionURL == "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
 
         engine.recordSelection(query: "full disk access", match: fda)
+
+        let fdaAfter = try #require((await engine.search("full disk access", limit: 5)).matches.first)
+        #expect(fdaAfter.id == fda.id)
+        #expect(fdaAfter.frecencyScore > 0)
 
         let timeZone = try #require((await engine.search("time zone", limit: 5)).matches.first)
         #expect(timeZone.item.name == "Date & Time")
@@ -284,6 +350,32 @@ struct SystemSettingsSearchSourceTests {
         let lowPowerAfter = try #require((await engine.search("low power mode", limit: 5)).matches.first)
         #expect(lowPowerAfter.id == "setting:com.apple.Battery-Settings.extension:currentSource")
         #expect(lowPowerAfter.frecencyScore == 0)
+
+        // Directly prove isolation when two distinct sub-panes share the exact same fallback actionURL.
+        let sharedURL = "x-apple.systempreferences:com.example.SharedPane"
+        let sharedCatalog = StaticSystemSettingsCatalog(panes: [
+            SystemSettingPane(
+                bundleID: "com.example.SharedPane",
+                displayName: "Shared Pane",
+                bundlePath: "/System/Library/ExtensionKit/Extensions/SharedPane.appex",
+                settingsURL: sharedURL,
+                subPanes: [
+                    SystemSettingSubPane(groupID: "alphaGroup", title: "Alpha Option", anchorURL: sharedURL),
+                    SystemSettingSubPane(groupID: "betaGroup", title: "Beta Option", anchorURL: sharedURL),
+                ]
+            ),
+        ])
+        let sharedEngine = try Self.makeEngine(catalog: sharedCatalog)
+        let alpha = try #require((await sharedEngine.search("alpha option", limit: 5)).matches.first)
+        let beta = try #require((await sharedEngine.search("beta option", limit: 5)).matches.first)
+        #expect(alpha.actionURL == sharedURL)
+        #expect(beta.actionURL == sharedURL)
+        #expect(alpha.id != beta.id)
+        sharedEngine.recordSelection(query: "alpha option", match: alpha)
+        let alphaAfter = try #require((await sharedEngine.search("alpha option", limit: 5)).matches.first)
+        let betaAfter = try #require((await sharedEngine.search("beta option", limit: 5)).matches.first)
+        #expect(alphaAfter.frecencyScore > 0)
+        #expect(betaAfter.frecencyScore == 0)
     }
 
     @Test("M6 live catalog: short technical aliases and compound Settings queries resolve accurately with no path leaks")
@@ -304,6 +396,17 @@ struct SystemSettingsSearchSourceTests {
         let permTop = try #require((await engine.search("settings:permissions", limit: 10)).matches.first)
         #expect(permTop.item.name == "Privacy & Security")
 
+        let airpodsTop = try #require((await engine.search("settings:airpods", limit: 10)).matches.first)
+        #expect(airpodsTop.item.name == "Bluetooth")
+
+        let updatesTop = try #require((await engine.search("settings:updates", limit: 10)).matches.first)
+        #expect(updatesTop.item.name == "Software Update")
+
+        let cameraTop = try #require((await engine.search("settings:camera", limit: 10)).matches.first)
+        #expect(cameraTop.item.name == "Privacy & Security")
+        #expect(cameraTop.actionURL == "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")
+        #expect(cameraTop.id == "setting:com.apple.settings.PrivacySecurity.extension:Privacy_Camera")
+
         let privacyCam = await engine.search("settings:privacy camera", limit: 10)
         let privacyCamTop = try #require(privacyCam.matches.first)
         #expect(privacyCamTop.item.name == "Privacy & Security")
@@ -321,16 +424,31 @@ struct SystemSettingsSearchSourceTests {
         #expect(libSound.matches.isEmpty)
     }
 
-    @Test("M7 live catalog: German preferredLanguages resolves localized searchTerms and display name")
+    @Test("M7 live catalog: German preferredLanguages resolves localized searchTerms and display names")
     func liveCatalogGermanLocalization() async throws {
-        let germanCatalog = MacOSSystemSettingsCatalog(isPortableMac: true, preferredLanguages: ["de"])
-        let engine = try Self.makeEngine(catalog: germanCatalog)
+        let germanPortableCatalog = MacOSSystemSettingsCatalog(isPortableMac: true, preferredLanguages: ["de"])
+        let germanDesktopCatalog = MacOSSystemSettingsCatalog(isPortableMac: false, preferredLanguages: ["de"])
+        let engine = try Self.makeEngine(catalog: germanPortableCatalog)
 
         let match = try #require((await engine.search("Vollzugriff auf die Festplatte", limit: 10)).matches.first)
         #expect(match.matchSource == .systemSetting)
         #expect(match.item.name == "Datenschutz & Sicherheit")
         #expect(match.actionURL == "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
         #expect(match.id == "setting:com.apple.settings.PrivacySecurity.extension:Privacy_AllFiles")
+
+        let batterieTop = try #require((await engine.search("Batterie", limit: 10)).matches.first)
+        #expect(batterieTop.item.name == "Batterie")
+        #expect(batterieTop.item.name != "PowerPreferences")
+
+        let batteriezustandTop = try #require((await engine.search("Batteriezustand", limit: 10)).matches.first)
+        #expect(batteriezustandTop.item.name == "Batterie")
+        #expect(batteriezustandTop.item.name != "PowerPreferences")
+
+        let desktopBattery = try #require(germanDesktopCatalog.loadPanes().first {
+            $0.bundleID == "com.apple.Battery-Settings.extension"
+        })
+        #expect(desktopBattery.displayName == "Energie")
+        #expect(desktopBattery.displayName != "PowerPreferences")
     }
 
     @Test("M7 live catalog: isPortableMac filters entry-level and group-level desktopOnly/portableOnly entries")
@@ -404,6 +522,24 @@ struct SystemSettingsSearchSourceTests {
         let response = await engine.search("notes", limit: 10)
         #expect(response.matches.count == 1)
         #expect(response.matches.first?.score == 20)
+    }
+
+    @Test("Low: deduplicatePreservingOrder collapses duplicate Spotlight file matches keeping highest score")
+    func spotlightDeduplicationCollapsesDuplicates() {
+        let path = "/Users/test/Documents/report.pdf"
+        let item = IndexedItem(id: 42, path: path, name: "report.pdf", kind: .file)
+        let other = IndexedItem(id: 43, path: "/Users/test/Documents/other.pdf", name: "other.pdf", kind: .file)
+        let matches = [
+            SearchMatch(id: path, item: item, score: 50, lexicalScore: 50, matchSource: .filename),
+            SearchMatch(id: other.path, item: other, score: 40, lexicalScore: 40, matchSource: .filename),
+            SearchMatch(id: path, item: item, score: 80, lexicalScore: 80, matchSource: .filename),
+        ]
+
+        let deduped = HybridRanker.deduplicatePreservingOrder(matches, limit: 25)
+        #expect(deduped.count == 2)
+        #expect(deduped[0].item.path == path)
+        #expect(deduped[0].score == 80)
+        #expect(deduped[1].item.path == other.path)
     }
 
     // MARK: - Static catalog unit tests
@@ -666,20 +802,27 @@ struct SystemSettingsSearchSourceTests {
 
     @Test("Live MacOSSystemSettingsCatalog discovers core macOS panes and excludes FollowUpSettingsExtension")
     func liveMacOSCatalogDiscovery() throws {
-        let panes = MacOSSystemSettingsCatalog().loadPanes()
+        let panes = MacOSSystemSettingsCatalog(preferredLanguages: ["en"]).loadPanes()
         let byID = Dictionary(uniqueKeysWithValues: panes.map { ($0.bundleID, $0) })
 
         #expect(byID["com.apple.BluetoothSettings"]?.displayName == "Bluetooth")
+        #expect(byID["com.apple.BluetoothSettings"]?.settingsURL == "x-apple.systempreferences:com.apple.BluetoothSettings")
         #expect(byID["com.apple.Date-Time-Settings.extension"]?.displayName == "Date & Time")
         #expect(byID["com.apple.settings.PrivacySecurity.extension"]?.displayName == "Privacy & Security")
         #expect(byID["com.apple.wifi-settings-extension"]?.displayName == "Wi-Fi")
         #expect(byID["com.apple.Battery-Settings.extension"]?.displayName == "Battery")
+        #expect(byID["com.apple.Battery-Settings.extension"]?.legacyBundleID == "com.apple.preference.battery")
+        #expect(byID["com.apple.Spotlight-Settings.extension"]?.legacyBundleID == "com.apple.preference.spotlight")
+        #expect(byID["com.apple.Spotlight-Settings.extension"]?.subPanes.allSatisfy {
+            !($0.anchorURL?.contains("com.apple.preference.speech") ?? false)
+        } == true)
         #expect(byID["com.apple.FollowUpSettings.FollowUpSettingsExtension"] == nil)
 
         for pane in panes {
             #expect(!pane.displayName.contains("\u{2011}"))
             #expect(!pane.displayName.contains("\u{00A0}"))
-            #expect(pane.settingsURL == "x-apple.systempreferences:\(pane.bundleID)")
+            #expect(pane.settingsURL.hasPrefix("x-apple.systempreferences:"))
+            #expect(!pane.settingsURL.hasSuffix(":"))
         }
     }
 }

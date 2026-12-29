@@ -8,6 +8,7 @@ public struct SystemSettingSubPane: Sendable, Hashable {
     public let anchorURL: String?
     public let isPortableOnly: Bool
     public let isDesktopOnly: Bool
+    let isCurated: Bool
 
     public init(
         groupID: String? = nil,
@@ -17,12 +18,33 @@ public struct SystemSettingSubPane: Sendable, Hashable {
         isPortableOnly: Bool = false,
         isDesktopOnly: Bool = false
     ) {
+        self.init(
+            groupID: groupID,
+            title: title,
+            indexTerms: indexTerms,
+            anchorURL: anchorURL,
+            isPortableOnly: isPortableOnly,
+            isDesktopOnly: isDesktopOnly,
+            isCurated: false
+        )
+    }
+
+    fileprivate init(
+        groupID: String?,
+        title: String,
+        indexTerms: [String],
+        anchorURL: String?,
+        isPortableOnly: Bool = false,
+        isDesktopOnly: Bool = false,
+        isCurated: Bool
+    ) {
         self.groupID = groupID
         self.title = title
         self.indexTerms = indexTerms
         self.anchorURL = anchorURL
         self.isPortableOnly = isPortableOnly
         self.isDesktopOnly = isDesktopOnly
+        self.isCurated = isCurated
     }
 }
 
@@ -273,6 +295,8 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
 
     public static let primarySynonymsByBundleID: [String: [String]] = [
         "com.apple.Appearance-Settings.extension": ["dark", "dark mode", "light mode", "theme"],
+        "com.apple.BluetoothSettings": ["airpods"],
+        "com.apple.Software-Update-Settings.extension": ["updates"],
         "com.apple.settings.PrivacySecurity.extension": ["permissions", "permission"],
     ]
 
@@ -282,13 +306,22 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
                 groupID: "Privacy_AllFiles",
                 title: "Full Disk Access",
                 indexTerms: ["full disk access", "fda"],
-                anchorURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+                anchorURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+                isCurated: true
+            ),
+            SystemSettingSubPane(
+                groupID: "Privacy_Camera",
+                title: "Camera",
+                indexTerms: ["camera"],
+                anchorURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera",
+                isCurated: true
             ),
             SystemSettingSubPane(
                 groupID: "Privacy_ScreenCapture",
                 title: "Screen Recording",
                 indexTerms: ["screen recording", "screen capture"],
-                anchorURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+                anchorURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+                isCurated: true
             ),
         ],
         "com.apple.Date-Time-Settings.extension": [
@@ -296,7 +329,8 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
                 groupID: "TimeZonePref",
                 title: "Time Zone",
                 indexTerms: ["timezone", "time zone"],
-                anchorURL: "x-apple.systempreferences:com.apple.preference.datetime?TimeZonePref"
+                anchorURL: "x-apple.systempreferences:com.apple.preference.datetime?TimeZonePref",
+                isCurated: true
             ),
         ],
         "com.apple.Displays-Settings.extension": [
@@ -304,7 +338,8 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
                 groupID: "nightShiftSection",
                 title: "Night Shift",
                 indexTerms: ["night shift"],
-                anchorURL: "x-apple.systempreferences:com.apple.preference.displays?nightShiftSection"
+                anchorURL: "x-apple.systempreferences:com.apple.preference.displays?nightShiftSection",
+                isCurated: true
             ),
         ],
     ]
@@ -407,14 +442,16 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
                 bundleURL: url,
                 infoDict: dict,
                 localization: selectedLocalization,
-                isEnglish: isEnglish
+                isEnglish: isEnglish,
+                isPortableMac: isPortableMac
             )
             guard !displayName.isEmpty else {
                 continue
             }
 
             let legacyBundleID = Self.parseLegacyBundleID(
-                from: settingsAttrs?["legacyBundleIdentifier"]
+                from: settingsAttrs?["legacyBundleIdentifier"],
+                bundleID: bundleID
             )
 
             let searchTermsFileName = settingsAttrs?["searchTermsFileName"] as? String
@@ -462,23 +499,52 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
         return preferred == "en" || preferred.hasPrefix("en-") || preferred.hasPrefix("en_")
     }
 
-    private static func parseLegacyBundleID(from raw: Any?) -> String? {
+    private static let genericIdentifierTokens: Set<String> = [
+        "com", "apple", "settings", "setting", "extension",
+        "preference", "preferences", "pref", "pane", "prefpane", "ui",
+    ]
+
+    private static func identifierStemTokens(_ identifier: String) -> Set<String> {
+        Set(
+            tokenizeNormalized(identifier.lowercased())
+                .filter { $0.count >= 2 && !genericIdentifierTokens.contains($0) }
+        )
+    }
+
+    private static func parseLegacyBundleID(from raw: Any?, bundleID: String) -> String? {
         if let string = raw as? String {
             let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }
         if let array = raw as? [String] {
-            for entry in array {
-                let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    return trimmed
+            let candidates = array
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            guard let first = candidates.first else {
+                return nil
+            }
+            if candidates.count == 1 {
+                return first
+            }
+
+            let targetTokens = identifierStemTokens(bundleID)
+            var bestCandidate = first
+            var bestOverlap = 0
+            for entry in candidates {
+                let overlap = identifierStemTokens(entry).intersection(targetTokens).count
+                if overlap > bestOverlap {
+                    bestOverlap = overlap
+                    bestCandidate = entry
                 }
             }
+            return bestCandidate
         }
         return nil
     }
 
-    private static func localizedInfoPlistName(
+    private static func localizedTableValue(
+        keys: [String],
+        table: String,
         bundle: Bundle?,
         localization: String?
     ) -> String? {
@@ -496,23 +562,25 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
 
         for loc in locCandidates {
             if let stringsURL = bundle.url(
-                forResource: "InfoPlist",
+                forResource: table,
                 withExtension: "strings",
                 subdirectory: nil,
                 localization: loc
             ),
                let dict = NSDictionary(contentsOf: stringsURL) as? [String: Any]
             {
-                if let value = (dict["CFBundleDisplayName"] as? String) ?? (dict["CFBundleName"] as? String) {
-                    let normalized = normalizeDisplayText(value)
-                    if !normalized.isEmpty {
-                        return normalized
+                for key in keys {
+                    if let value = dict[key] as? String {
+                        let normalized = normalizeDisplayText(value)
+                        if !normalized.isEmpty {
+                            return normalized
+                        }
                     }
                 }
             }
         }
 
-        if let loctableURL = bundle.url(forResource: "InfoPlist", withExtension: "loctable"),
+        if let loctableURL = bundle.url(forResource: table, withExtension: "loctable"),
            let data = try? Data(contentsOf: loctableURL),
            let plist = try? PropertyListSerialization.propertyList(
                from: data,
@@ -521,12 +589,14 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
            ) as? [String: Any]
         {
             for loc in locCandidates {
-                if let locDict = plist[loc] as? [String: Any],
-                   let value = (locDict["CFBundleDisplayName"] as? String) ?? (locDict["CFBundleName"] as? String)
-                {
-                    let normalized = normalizeDisplayText(value)
-                    if !normalized.isEmpty {
-                        return normalized
+                if let locDict = plist[loc] as? [String: Any] {
+                    for key in keys {
+                        if let value = locDict[key] as? String {
+                            let normalized = normalizeDisplayText(value)
+                            if !normalized.isEmpty {
+                                return normalized
+                            }
+                        }
                     }
                 }
             }
@@ -541,14 +611,37 @@ public struct MacOSSystemSettingsCatalog: SystemSettingsCatalog {
         bundleURL: URL,
         infoDict: [String: Any],
         localization: String?,
-        isEnglish: Bool
+        isEnglish: Bool,
+        isPortableMac: Bool
     ) -> String {
         if isEnglish, let override = displayNameOverrides[bundleID] {
             return override
         }
 
-        if let localizedName = localizedInfoPlistName(bundle: bundle, localization: localization) {
+        if let localizedName = localizedTableValue(
+            keys: ["CFBundleDisplayName", "CFBundleName"],
+            table: "InfoPlist",
+            bundle: bundle,
+            localization: localization
+        ) {
             return localizedName
+        }
+
+        if bundleID == "com.apple.Battery-Settings.extension" {
+            let key = isPortableMac ? "BATTERY_PREF_TITLE" : "ENERGY_SAVER_PREF_TITLE"
+            if let label = localizedTableValue(
+                keys: [key],
+                table: "Localizable",
+                bundle: bundle,
+                localization: localization
+            ) ?? localizedTableValue(
+                keys: [key],
+                table: "BatteryUI",
+                bundle: bundle,
+                localization: localization
+            ) {
+                return label
+            }
         }
 
         let localized = bundle?.localizedInfoDictionary
@@ -905,8 +998,10 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
         let isPrimarySynonym: Bool
         let isCompound: Bool
         let isIncidental: Bool
+        let isCurated: Bool
         let priority: Int
         let textLength: Int
+        let titleLength: Int
 
         func matchID(bundleID: String) -> String {
             if let groupID, !groupID.isEmpty {
@@ -1018,12 +1113,31 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                 best = candidate
                 return
             }
-            if candidate.priority > current.priority
-                || (candidate.priority == current.priority && candidate.score > current.score)
-                || (candidate.priority == current.priority
-                    && candidate.score == current.score
-                    && candidate.textLength < current.textLength)
-            {
+            if candidate.priority != current.priority {
+                if candidate.priority > current.priority {
+                    best = candidate
+                }
+                return
+            }
+            if candidate.score != current.score {
+                if candidate.score > current.score {
+                    best = candidate
+                }
+                return
+            }
+            if candidate.isCurated != current.isCurated {
+                if candidate.isCurated {
+                    best = candidate
+                }
+                return
+            }
+            if candidate.textLength != current.textLength {
+                if candidate.textLength < current.textLength {
+                    best = candidate
+                }
+                return
+            }
+            if candidate.titleLength < current.titleLength {
                 best = candidate
             }
         }
@@ -1044,8 +1158,10 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                         isPrimarySynonym: true,
                         isCompound: false,
                         isIncidental: false,
+                        isCurated: true,
                         priority: 8,
-                        textLength: normalized.count
+                        textLength: normalized.count,
+                        titleLength: normalized.count
                     )
                 )
             } else if normalizedQuery.count >= Self.minimumPartialQueryLength,
@@ -1061,8 +1177,10 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                         isPrimarySynonym: true,
                         isCompound: false,
                         isIncidental: false,
+                        isCurated: true,
                         priority: 7,
-                        textLength: normalized.count
+                        textLength: normalized.count,
+                        titleLength: normalized.count
                     )
                 )
             }
@@ -1088,8 +1206,10 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                             isPrimarySynonym: false,
                             isCompound: false,
                             isIncidental: false,
+                            isCurated: subPane.isCurated,
                             priority: 8,
-                            textLength: normalizedTitle.count
+                            textLength: normalizedTitle.count,
+                            titleLength: normalizedTitle.count
                         )
                     )
                 } else if isShortExactAcronym && containsWholeWord(needle: normalizedQuery, in: normalizedTitle) {
@@ -1103,8 +1223,10 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                             isPrimarySynonym: false,
                             isCompound: false,
                             isIncidental: false,
+                            isCurated: subPane.isCurated,
                             priority: 4,
-                            textLength: normalizedTitle.count
+                            textLength: normalizedTitle.count,
+                            titleLength: normalizedTitle.count
                         )
                     )
                 } else if normalizedQuery.count >= Self.minimumPartialQueryLength {
@@ -1119,8 +1241,10 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                                 isPrimarySynonym: false,
                                 isCompound: false,
                                 isIncidental: false,
+                                isCurated: subPane.isCurated,
                                 priority: 5,
-                                textLength: normalizedTitle.count
+                                textLength: normalizedTitle.count,
+                                titleLength: normalizedTitle.count
                             )
                         )
                     } else if containsAtWordBoundary(needle: normalizedQuery, in: normalizedTitle) {
@@ -1137,9 +1261,11 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                                 isExactTitle: false,
                                 isPrimarySynonym: false,
                                 isCompound: false,
-                                isIncidental: false,
-                                priority: isLongSentence ? 3 : 4,
-                                textLength: normalizedTitle.count
+                                isIncidental: isLongSentence,
+                                isCurated: subPane.isCurated,
+                                priority: isLongSentence ? 2 : 4,
+                                textLength: normalizedTitle.count,
+                                titleLength: normalizedTitle.count
                             )
                         )
                     } else if !queryTokens.isEmpty && allQueryTokensMatch(queryTokens, targetTokens: titleTokens) {
@@ -1156,9 +1282,11 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                                 isExactTitle: false,
                                 isPrimarySynonym: false,
                                 isCompound: false,
-                                isIncidental: false,
-                                priority: isLongSentence ? 2 : 4,
-                                textLength: normalizedTitle.count
+                                isIncidental: isLongSentence,
+                                isCurated: subPane.isCurated,
+                                priority: isLongSentence ? 1 : 4,
+                                textLength: normalizedTitle.count,
+                                titleLength: normalizedTitle.count
                             )
                         )
                     }
@@ -1193,9 +1321,11 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                             isExactTitle: false,
                             isPrimarySynonym: false,
                             isCompound: false,
-                            isIncidental: !isMultiTokenExact,
-                            priority: isMultiTokenExact ? 6 : 2,
-                            textLength: normalizedTerm.count
+                            isIncidental: !(isMultiTokenExact && subPane.isCurated),
+                            isCurated: subPane.isCurated,
+                            priority: isMultiTokenExact ? 6 : 3,
+                            textLength: normalizedTerm.count,
+                            titleLength: normalizedTitle.isEmpty ? normalizedTerm.count : normalizedTitle.count
                         )
                     )
                 } else if normalizedQuery.count >= Self.minimumPartialQueryLength {
@@ -1210,8 +1340,10 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                                 isPrimarySynonym: false,
                                 isCompound: false,
                                 isIncidental: true,
+                                isCurated: subPane.isCurated,
                                 priority: 1,
-                                textLength: normalizedTerm.count
+                                textLength: normalizedTerm.count,
+                                titleLength: normalizedTitle.isEmpty ? normalizedTerm.count : normalizedTitle.count
                             )
                         )
                     } else if containsAtWordBoundary(needle: normalizedQuery, in: normalizedTerm) {
@@ -1225,8 +1357,10 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                                 isPrimarySynonym: false,
                                 isCompound: false,
                                 isIncidental: true,
+                                isCurated: subPane.isCurated,
                                 priority: 1,
-                                textLength: normalizedTerm.count
+                                textLength: normalizedTerm.count,
+                                titleLength: normalizedTitle.isEmpty ? normalizedTerm.count : normalizedTitle.count
                             )
                         )
                     } else if !queryTokens.isEmpty && allQueryTokensMatch(queryTokens, targetTokens: termTokens) {
@@ -1240,8 +1374,10 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                                 isPrimarySynonym: false,
                                 isCompound: false,
                                 isIncidental: true,
+                                isCurated: subPane.isCurated,
                                 priority: 0,
-                                textLength: normalizedTerm.count
+                                textLength: normalizedTerm.count,
+                                titleLength: normalizedTitle.isEmpty ? normalizedTerm.count : normalizedTitle.count
                             )
                         )
                     }
@@ -1285,6 +1421,7 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                         let snippet = !subPane.title.isEmpty
                             ? subPane.title
                             : (subPane.indexTerms.first ?? pane.displayName)
+                        let effectiveLength = normalizedTitle.isEmpty ? snippet.count : normalizedTitle.count
                         consider(
                             SubPaneMatchCandidate(
                                 score: compoundMatch.score,
@@ -1295,8 +1432,10 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                                 isPrimarySynonym: false,
                                 isCompound: true,
                                 isIncidental: false,
+                                isCurated: subPane.isCurated,
                                 priority: compoundMatch.priority,
-                                textLength: normalizedTitle.isEmpty ? snippet.count : normalizedTitle.count
+                                textLength: effectiveLength,
+                                titleLength: effectiveLength
                             )
                         )
                     }
@@ -1322,8 +1461,10 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                             isPrimarySynonym: false,
                             isCompound: false,
                             isIncidental: true,
-                            priority: 2,
-                            textLength: normalizedKeyword.count
+                            isCurated: false,
+                            priority: 3,
+                            textLength: normalizedKeyword.count,
+                            titleLength: normalizedKeyword.count
                         )
                     )
                 } else if normalizedQuery.count >= Self.minimumPartialQueryLength,
@@ -1339,8 +1480,10 @@ public final class SystemSettingsSearchSource: SearchSource, @unchecked Sendable
                             isPrimarySynonym: false,
                             isCompound: false,
                             isIncidental: true,
+                            isCurated: false,
                             priority: 1,
-                            textLength: normalizedKeyword.count
+                            textLength: normalizedKeyword.count,
+                            titleLength: normalizedKeyword.count
                         )
                     )
                 }
