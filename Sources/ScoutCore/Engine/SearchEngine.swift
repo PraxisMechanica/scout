@@ -62,7 +62,8 @@ public final class SearchEngine: @unchecked Sendable {
         if config.enableSystemSettings {
             let settingsSource = SystemSettingsSearchSource(
                 catalog: systemSettingsCatalog ?? MacOSSystemSettingsCatalog(),
-                database: database
+                database: database,
+                weights: weights
             )
             self.systemSettingsSource = settingsSource
             self.extraSources = [settingsSource] + extraSources
@@ -240,16 +241,26 @@ public final class SearchEngine: @unchecked Sendable {
     }
 
     public func recordSelection(query: String, item: IndexedItem) {
-        try? database.recordSelection(
-            queryPrefix: ParsedQuery(query).lowercase,
-            itemPath: item.path
-        )
+        recordSelection(query: query, item: item, now: Date().timeIntervalSince1970)
     }
 
     public func recordSelection(query: String, match: SearchMatch) {
+        recordSelection(query: query, match: match, now: Date().timeIntervalSince1970)
+    }
+
+    func recordSelection(query: String, item: IndexedItem, now: Double) {
         try? database.recordSelection(
             queryPrefix: ParsedQuery(query).lowercase,
-            itemPath: match.actionURL ?? match.item.path
+            itemPath: item.path,
+            now: now
+        )
+    }
+
+    func recordSelection(query: String, match: SearchMatch, now: Double) {
+        try? database.recordSelection(
+            queryPrefix: ParsedQuery(query).lowercase,
+            itemPath: match.actionURL ?? match.item.path,
+            now: now
         )
     }
 

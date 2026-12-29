@@ -8,25 +8,34 @@ public enum HybridRanker {
         public let lexical: FuzzyMatcher.MatchResult?
         public let semanticSimilarity: Float?
         public let frecency: Double
+        public let frecencySignal: FrecencySignal?
 
         public init(
             item: IndexedItem,
             lexical: FuzzyMatcher.MatchResult?,
             semanticSimilarity: Float?,
-            frecency: Double
+            frecency: Double,
+            frecencySignal: FrecencySignal? = nil
         ) {
             self.item = item
             self.lexical = lexical
             self.semanticSimilarity = semanticSimilarity
             self.frecency = frecency
+            self.frecencySignal = frecencySignal
         }
     }
 
     public struct Weights: Sendable {
         public let lexicalWeight: Double
         public let semanticWeight: Double
+        public let lexicalSemanticWeight: Double
         public let semanticThreshold: Float
         public let frecencyWeight: Double
+        public let exactPhraseBaseBoost: Double
+        public let exactPhraseScoreWeight: Double
+        public let exactPhraseRecencyWeight: Double
+        public let prefixPhraseWeight: Double
+        public let globalFrecencyWeight: Double
         public let applicationBoost: Double
         public let applicationExactOrPrefixBoost: Double
 
@@ -37,13 +46,25 @@ public enum HybridRanker {
             semanticWeight: Double = 260.0,
             semanticThreshold: Float = 0.36,
             frecencyWeight: Double = 140.0,
-            applicationBoost: Double = 65.0,
-            applicationExactOrPrefixBoost: Double = 110.0
+            applicationBoost: Double = 110.0,
+            applicationExactOrPrefixBoost: Double = 240.0,
+            lexicalSemanticWeight: Double = 55.0,
+            exactPhraseBaseBoost: Double = 240.0,
+            exactPhraseScoreWeight: Double = 240.0,
+            exactPhraseRecencyWeight: Double = 620.0,
+            prefixPhraseWeight: Double = 160.0,
+            globalFrecencyWeight: Double = 40.0
         ) {
             self.lexicalWeight = lexicalWeight
             self.semanticWeight = semanticWeight
+            self.lexicalSemanticWeight = lexicalSemanticWeight
             self.semanticThreshold = semanticThreshold
             self.frecencyWeight = frecencyWeight
+            self.exactPhraseBaseBoost = exactPhraseBaseBoost
+            self.exactPhraseScoreWeight = exactPhraseScoreWeight
+            self.exactPhraseRecencyWeight = exactPhraseRecencyWeight
+            self.prefixPhraseWeight = prefixPhraseWeight
+            self.globalFrecencyWeight = globalFrecencyWeight
             self.applicationBoost = applicationBoost
             self.applicationExactOrPrefixBoost = applicationExactOrPrefixBoost
         }
@@ -56,7 +77,21 @@ public enum HybridRanker {
     }
 
     private static let lexicalSemanticTieBreakFloor: Double = 0.25
-    private static let lexicalSemanticTieBreakScale: Double = 90.0
+
+    public static func frecencyBoost(for signal: FrecencySignal, weights: Weights = .default) -> Double {
+        let scale = weights.frecencyWeight / Weights.default.frecencyWeight
+        guard scale.isFinite, scale > 0 else { return 0 }
+        let exactScore = sanitizedFrecency(signal.exactPhraseScore)
+        let exactRecency = sanitizedFrecency(signal.exactPhraseRecency)
+        let prefixScore = sanitizedFrecency(signal.prefixPhraseScore)
+        let globalScore = sanitizedFrecency(signal.globalScore)
+        let exactLatch = exactScore > 0 ? min(1.0, exactScore * 4.0) * weights.exactPhraseBaseBoost : 0
+        return (exactLatch
+            + log1p(exactScore) * weights.exactPhraseScoreWeight
+            + exactRecency * weights.exactPhraseRecencyWeight
+            + log1p(prefixScore) * weights.prefixPhraseWeight
+            + log1p(globalScore) * weights.globalFrecencyWeight) * scale
+    }
 
     public static func rank(
         candidates: [CandidateSignals],
@@ -80,31 +115,28 @@ public enum HybridRanker {
             let finiteSim = finiteSimilarity(candidate.semanticSimilarity)
             let hasLexical = candidate.lexical != nil
             let passesSemanticThreshold = (finiteSim ?? -Float.infinity) >= weights.semanticThreshold
+            let hasExactPhraseSelection = sanitizedFrecency(candidate.frecencySignal?.exactPhraseScore ?? 0) > 1e-4
 
-            // Never allow pure frecency to surface unrelated items.
-            guard hasLexical || passesSemanticThreshold else { continue }
+            // Pure global frecency never admits unrelated items; exact-phrase selections stay eligible.
+            guard hasLexical || passesSemanticThreshold || hasExactPhraseSelection else { continue }
 
             let lexicalScore = (candidate.lexical?.score ?? 0) * weights.lexicalWeight
-
             let semanticScore: Double
-            if let sim = finiteSim {
-                if sim >= weights.semanticThreshold {
-                    semanticScore = max(0, Double(sim)) * weights.semanticWeight
-                } else if hasLexical {
-                    semanticScore = max(0, Double(sim) - lexicalSemanticTieBreakFloor)
-                        * lexicalSemanticTieBreakScale
-                } else {
-                    semanticScore = 0
-                }
+            if hasLexical {
+                semanticScore = finiteSim.map {
+                    max(0, Double($0) - Self.lexicalSemanticTieBreakFloor) * weights.lexicalSemanticWeight
+                } ?? 0
+            } else if passesSemanticThreshold, let sim = finiteSim {
+                semanticScore = max(0, Double(sim)) * weights.semanticWeight
             } else {
                 semanticScore = 0
             }
 
-            let safeFrecency = sanitizedFrecency(candidate.frecency)
-            let frecencyScore = log1p(safeFrecency) * weights.frecencyWeight
+            let frecencyScore = candidate.frecencySignal.map { Self.frecencyBoost(for: $0, weights: weights) }
+                ?? (log1p(sanitizedFrecency(candidate.frecency)) * weights.frecencyWeight)
 
             let appBoost: Double
-            if let lexical = candidate.lexical, candidate.item.kind == .application {
+            if !hasExactPhraseSelection, let lexical = candidate.lexical, candidate.item.kind == .application {
                 appBoost = lexical.isExactOrPrefix
                     ? weights.applicationExactOrPrefixBoost
                     : weights.applicationBoost
@@ -115,7 +147,7 @@ public enum HybridRanker {
             let finalScore = lexicalScore + semanticScore + frecencyScore + appBoost
 
             let matchSource: MatchSource
-            if hasLexical {
+            if hasLexical || !passesSemanticThreshold {
                 matchSource = defaultMatchSource(for: candidate.item.kind)
             } else {
                 matchSource = .semanticFilename
@@ -207,8 +239,8 @@ public enum HybridRanker {
         weights: Weights
     ) -> [SearchMatch] {
         let sorted = candidates.sorted { lhs, rhs in
-            let lFrec = sanitizedFrecency(lhs.frecency)
-            let rFrec = sanitizedFrecency(rhs.frecency)
+            let lFrec = sanitizedFrecency(lhs.frecencySignal?.globalScore ?? lhs.frecency)
+            let rFrec = sanitizedFrecency(rhs.frecencySignal?.globalScore ?? rhs.frecency)
             let lHasFrec = lFrec > 0
             let rHasFrec = rFrec > 0
 
@@ -238,8 +270,9 @@ public enum HybridRanker {
 
         let top = sorted.prefix(limit)
         return top.map { candidate in
-            let safeFrecency = sanitizedFrecency(candidate.frecency)
-            let frecencyScore = safeFrecency > 0 ? log1p(safeFrecency) * weights.frecencyWeight : 0
+            let safeFrecency = sanitizedFrecency(candidate.frecencySignal?.globalScore ?? candidate.frecency)
+            let weight = candidate.frecencySignal != nil ? weights.globalFrecencyWeight : weights.frecencyWeight
+            let frecencyScore = safeFrecency > 0 ? log1p(safeFrecency) * weight : 0
             return SearchMatch(
                 id: candidate.item.path,
                 item: candidate.item,
@@ -325,12 +358,26 @@ public enum HybridRanker {
         }
 
         let frecency = max(sanitizedFrecency(existing.frecency), sanitizedFrecency(incoming.frecency))
+        let frecencySignal: FrecencySignal?
+        switch (existing.frecencySignal, incoming.frecencySignal) {
+        case let (a?, b?):
+            frecencySignal = FrecencySignal(
+                exactPhraseScore: max(sanitizedFrecency(a.exactPhraseScore), sanitizedFrecency(b.exactPhraseScore)),
+                exactPhraseRecency: max(sanitizedFrecency(a.exactPhraseRecency), sanitizedFrecency(b.exactPhraseRecency)),
+                prefixPhraseScore: max(sanitizedFrecency(a.prefixPhraseScore), sanitizedFrecency(b.prefixPhraseScore)),
+                globalScore: max(sanitizedFrecency(a.globalScore), sanitizedFrecency(b.globalScore))
+            )
+        case let (a?, nil): frecencySignal = a
+        case let (nil, b?): frecencySignal = b
+        case (nil, nil): frecencySignal = nil
+        }
 
         return CandidateSignals(
             item: item,
             lexical: lexical,
             semanticSimilarity: semanticSimilarity,
-            frecency: frecency
+            frecency: frecency,
+            frecencySignal: frecencySignal
         )
     }
 
