@@ -320,12 +320,24 @@ struct SearchHUDView: View {
                 Text("Type to search macOS Spotlight index (files, contents, Mail)")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
-            } else if viewModel.spotlightBackendStatus == .unavailable {
+            } else if viewModel.spotlightBackendStatus == .unavailable
+                || viewModel.spotlightBackendStatus == .partialUnavailable
+            {
                 Text("Spotlight metadata unavailable — press ⌘⇧F to search in Finder")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
-            } else if viewModel.spotlightBackendStatus == .timedOut {
+            } else if viewModel.spotlightBackendStatus == .timedOut
+                || viewModel.spotlightBackendStatus == .partialTimeout
+            {
                 Text("Spotlight timed out — press ⌘⇧F to search in Finder")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            } else if viewModel.spotlightBackendStatus == .partialLimit {
+                Text("Spotlight reached scan limit — press ⌘⇧F to search in Finder")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            } else if viewModel.spotlightBackendStatus == .skipped {
+                Text("No matching System Settings")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
             } else {
@@ -440,31 +452,13 @@ struct SearchHUDView: View {
         }
 
         if viewModel.activeTab == .spotlight {
-            if viewModel.isSearchingSpotlight {
-                return "Searching · mds"
-            }
-            if !trimmedQuery.isEmpty {
-                let formattedMs = String(format: "%.1f ms", viewModel.elapsedMilliseconds)
-                let count = viewModel.matches.count
-                let hitLabel = count == 1 ? "1 hit" : "\(count) hits"
-                if viewModel.spotlightBackendStatus == .unavailable {
-                    if viewModel.spotlightMetadataHitCount == 0 && count > 0 {
-                        return "\(hitLabel) · \(formattedMs) · settings · Spotlight unavailable"
-                    }
-                    return "\(formattedMs) · Spotlight metadata unavailable"
-                }
-                if viewModel.spotlightBackendStatus == .timedOut && viewModel.spotlightMetadataHitCount == 0 {
-                    if count > 0 {
-                        return "\(hitLabel) · \(formattedMs) · settings · Spotlight timed out"
-                    }
-                    return "\(formattedMs) · Spotlight timed out"
-                }
-                let isSettingsOnly = !viewModel.matches.isEmpty
-                    && viewModel.matches.allSatisfy { $0.matchSource == .systemSetting }
-                let sourceLabel = isSettingsOnly ? "settings" : "mds"
-                return "\(hitLabel) · \(formattedMs) · \(sourceLabel)"
-            }
-            return "mds"
+            return SpotlightFooterFormatter.rightText(
+                matches: viewModel.matches,
+                elapsedMilliseconds: viewModel.elapsedMilliseconds,
+                status: viewModel.spotlightBackendStatus,
+                isSearching: viewModel.isSearchingSpotlight,
+                hasQuery: !trimmedQuery.isEmpty
+            )
         }
 
         if !trimmedQuery.isEmpty {

@@ -100,6 +100,8 @@ final class SearchViewModel: ObservableObject {
     private var toastTask: Task<Void, Never>?
     private let statusSequence = StatusSequence()
     private var latestStatusSequence: UInt64 = 0
+    private var spotlightSearchGeneration: UInt64 = 0
+    private var spotlightFinalGeneration: UInt64 = 0
     private var hasStarted = false
     private var hasSeededInitialResults = false
 
@@ -235,6 +237,7 @@ final class SearchViewModel: ObservableObject {
     }
 
     func stop() {
+        spotlightSearchGeneration &+= 1
         searchTask?.cancel()
         searchTask = nil
         startTask?.cancel()
@@ -252,6 +255,7 @@ final class SearchViewModel: ObservableObject {
         focusRequestToken &+= 1
         let wasOnOtherTab = activeTab != .scout
         if wasOnOtherTab {
+            spotlightSearchGeneration &+= 1
             searchTask?.cancel()
             searchTask = nil
             activeTab = .scout
@@ -276,6 +280,7 @@ final class SearchViewModel: ObservableObject {
             return
         }
 
+        spotlightSearchGeneration &+= 1
         searchTask?.cancel()
         searchTask = nil
         activeTab = tab
@@ -507,6 +512,8 @@ final class SearchViewModel: ObservableObject {
     }
 
     private func scheduleSearch(for rawQuery: String) {
+        spotlightSearchGeneration &+= 1
+        let generation = spotlightSearchGeneration
         searchTask?.cancel()
         searchTask = nil
 
@@ -552,7 +559,8 @@ final class SearchViewModel: ObservableObject {
                 guard !Task.isCancelled,
                       let self,
                       self.activeTab == .spotlight,
-                      self.query == rawQuery
+                      self.query == rawQuery,
+                      self.spotlightSearchGeneration == generation
                 else {
                     return
                 }
@@ -560,41 +568,95 @@ final class SearchViewModel: ObservableObject {
                 let clock = ContinuousClock()
                 let start = clock.now
                 let parsed = ParsedQuery(rawQuery)
-                let resolvedSpotlight: SpotlightSearchResponse
-                let results: [SearchMatch]
-                if let systemSettingsSource {
-                    async let spotlightResponse = spotlightSource.searchWithStatus(query: parsed, limit: 25)
-                    async let settingsHits = systemSettingsSource.search(query: parsed, limit: 25)
-                    resolvedSpotlight = await spotlightResponse
-                    let resolvedSettings = await settingsHits
-                    let nonEmpty = [resolvedSettings, resolvedSpotlight.matches].filter { !$0.isEmpty }
-                    results = nonEmpty.count == 1
-                        ? HybridRanker.deduplicatePreservingOrder(nonEmpty[0], limit: 25, kindFilter: parsed.kindFilter)
-                        : HybridRanker.merge(sourceMatches: nonEmpty, limit: 25, kindFilter: parsed.kindFilter)
-                } else {
-                    resolvedSpotlight = await spotlightSource.searchWithStatus(query: parsed, limit: 25)
-                    results = HybridRanker.deduplicatePreservingOrder(
-                        resolvedSpotlight.matches,
-                        limit: 25,
-                        kindFilter: parsed.kindFilter
-                    )
+                let settingsTask = systemSettingsSource.map { source in
+                    Task { await source.search(query: parsed, limit: 25) }
                 }
+
+                let resolvedSpotlight = await spotlightSource.searchStreaming(
+                    query: parsed,
+                    limit: 25
+                ) { [weak self] partial in
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              !Task.isCancelled,
+                              self.activeTab == .spotlight,
+                              self.query == rawQuery,
+                              self.spotlightSearchGeneration == generation,
+                              self.spotlightFinalGeneration < generation
+                        else {
+                            return
+                        }
+                        let partialSettings = await settingsTask?.value ?? []
+                        guard !Task.isCancelled,
+                              self.activeTab == .spotlight,
+                              self.query == rawQuery,
+                              self.spotlightSearchGeneration == generation,
+                              self.spotlightFinalGeneration < generation
+                        else {
+                            return
+                        }
+                        let nonEmpty = [partialSettings, partial.matches].filter { !$0.isEmpty }
+                        let partialResults = nonEmpty.count == 1
+                            ? HybridRanker.deduplicatePreservingOrder(nonEmpty[0], limit: 25, kindFilter: parsed.kindFilter)
+                            : HybridRanker.merge(sourceMatches: nonEmpty, limit: 25, kindFilter: parsed.kindFilter)
+                        guard !partialResults.isEmpty else { return }
+                        let previousSelectedID = self.matches.indices.contains(self.selectedIndex)
+                            ? self.matches[self.selectedIndex].id
+                            : nil
+                        let duration = start.duration(to: clock.now)
+                        let partialMs = Double(duration.components.seconds) * 1_000.0
+                            + Double(duration.components.attoseconds) / 1_000_000_000_000_000.0
+                        self.matches = partialResults
+                        self.resultsQuery = rawQuery
+                        self.spotlightBackendStatus = partial.status
+                        self.spotlightMetadataHitCount = partial.matches.count
+                        if let previousSelectedID,
+                           let idx = partialResults.firstIndex(where: { $0.id == previousSelectedID })
+                        {
+                            self.selectedIndex = idx
+                        } else {
+                            self.selectedIndex = 0
+                        }
+                        self.elapsedMilliseconds = partialMs
+                        self.onSelectionChanged?(self.selectedURL)
+                        self.notifyDesiredHeight()
+                    }
+                }
+
+                let resolvedSettings = await settingsTask?.value ?? []
+                guard !Task.isCancelled,
+                      self.activeTab == .spotlight,
+                      self.query == rawQuery,
+                      self.spotlightSearchGeneration == generation,
+                      resolvedSpotlight.status != .cancelled
+                else {
+                    settingsTask?.cancel()
+                    return
+                }
+
+                let nonEmpty = [resolvedSettings, resolvedSpotlight.matches].filter { !$0.isEmpty }
+                let results = nonEmpty.count == 1
+                    ? HybridRanker.deduplicatePreservingOrder(nonEmpty[0], limit: 25, kindFilter: parsed.kindFilter)
+                    : HybridRanker.merge(sourceMatches: nonEmpty, limit: 25, kindFilter: parsed.kindFilter)
                 let duration = start.duration(to: clock.now)
                 let elapsedMs = Double(duration.components.seconds) * 1_000.0
                     + Double(duration.components.attoseconds) / 1_000_000_000_000_000.0
 
-                guard !Task.isCancelled,
-                      self.activeTab == .spotlight,
-                      self.query == rawQuery
-                else {
-                    return
-                }
-
+                let previousSelectedID = self.matches.indices.contains(self.selectedIndex)
+                    ? self.matches[self.selectedIndex].id
+                    : nil
+                self.spotlightFinalGeneration = generation
                 self.matches = results
                 self.resultsQuery = rawQuery
                 self.spotlightBackendStatus = resolvedSpotlight.status
                 self.spotlightMetadataHitCount = resolvedSpotlight.matches.count
-                self.selectedIndex = 0
+                if let previousSelectedID,
+                   let idx = results.firstIndex(where: { $0.id == previousSelectedID })
+                {
+                    self.selectedIndex = idx
+                } else {
+                    self.selectedIndex = 0
+                }
                 self.elapsedMilliseconds = elapsedMs
                 self.isSearchingSpotlight = false
                 self.onSelectionChanged?(self.selectedURL)

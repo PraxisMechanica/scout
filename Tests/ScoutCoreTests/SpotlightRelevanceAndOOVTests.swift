@@ -17,21 +17,38 @@ private final class StubMetadataItem: NSMetadataItem, @unchecked Sendable {
 }
 
 private final class StubMetadataQuery: NSMetadataQuery, @unchecked Sendable {
-    private let items: [StubMetadataItem]
-    private let relevanceByIndex: [Int: Double]
+    private var items: [StubMetadataItem]
+    private var relevanceByIndex: [Int: Double]
     private let startResult: Bool
+    private let itemsRevealedOnStop: [StubMetadataItem]?
+    private let onResultRead: ((Int) -> Void)?
     private(set) var startCalled = false
-    private(set) var stopCalled = false
+    private(set) var stopCallCount = 0
+    private(set) var resultReadCount = 0
+    var stopCalled: Bool { stopCallCount > 0 }
 
     init(
         items: [StubMetadataItem],
         relevanceByIndex: [Int: Double] = [:],
-        startResult: Bool = false
+        startResult: Bool = false,
+        itemsRevealedOnStop: [StubMetadataItem]? = nil,
+        onResultRead: ((Int) -> Void)? = nil
     ) {
         self.items = items
         self.relevanceByIndex = relevanceByIndex
         self.startResult = startResult
+        self.itemsRevealedOnStop = itemsRevealedOnStop
+        self.onResultRead = onResultRead
         super.init()
+    }
+
+    func replaceItems(_ newItems: [StubMetadataItem], relevanceByIndex: [Int: Double] = [:]) {
+        self.items = newItems
+        self.relevanceByIndex = relevanceByIndex
+    }
+
+    func resetResultReadCount() {
+        resultReadCount = 0
     }
 
     override var resultCount: Int {
@@ -39,7 +56,9 @@ private final class StubMetadataQuery: NSMetadataQuery, @unchecked Sendable {
     }
 
     override func result(at idx: Int) -> Any {
-        items[idx]
+        resultReadCount += 1
+        onResultRead?(idx)
+        return items[idx]
     }
 
     override func value(ofAttribute attrName: String, forResultAt idx: Int) -> Any? {
@@ -58,7 +77,53 @@ private final class StubMetadataQuery: NSMetadataQuery, @unchecked Sendable {
     }
 
     override func stop() {
-        stopCalled = true
+        stopCallCount += 1
+        if let revealed = itemsRevealedOnStop {
+            items = revealed
+        }
+    }
+}
+
+private final class AtomicFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Bool
+
+    init(_ initialValue: Bool = false) {
+        self.value = initialValue
+    }
+
+    func set(_ newValue: Bool) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+
+    func get() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+private final class AtomicInt: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Int
+
+    init(_ initialValue: Int = 0) {
+        self.value = initialValue
+    }
+
+    func increment() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        value += 1
+        return value
+    }
+
+    func get() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }
 
@@ -157,6 +222,676 @@ struct SpotlightRelevanceAndOOVTests {
         #expect(results.map(\.item.name) == ["report_b.md", "report_a.md"])
         #expect(results[0].lexicalScore == results[1].lexicalScore)
         #expect(results[0].score > results[1].score)
+    }
+
+    @Test("rankSpotlightCandidates strictly orders content-only equal-lexical candidates by content relevance")
+    func spotlightContentOnlyEqualLexicalRelevanceOrdering() {
+        let syntheticHome = "/Users/test"
+        let sharedTimestamp: TimeInterval = 1_750_000_000
+        let candidates = [
+            SpotlightCandidate(
+                path: "/Users/test/Code/notes_a.md",
+                displayName: "notes_a.md",
+                kind: .file,
+                modifiedAt: sharedTimestamp,
+                kindLabel: "Markdown",
+                contentRelevance: 0.10,
+                isFromFilenameQuery: false
+            ),
+            SpotlightCandidate(
+                path: "/Users/test/Code/notes_b.md",
+                displayName: "notes_b.md",
+                kind: .file,
+                modifiedAt: sharedTimestamp,
+                kindLabel: "Markdown",
+                contentRelevance: 0.95,
+                isFromFilenameQuery: false
+            ),
+        ]
+
+        let results = NSMetadataSpotlightBackend.rankSpotlightCandidates(
+            candidates,
+            query: ParsedQuery("budget"),
+            limit: 10,
+            homeDirectory: syntheticHome,
+            now: sharedTimestamp + 3_600
+        )
+
+        #expect(results.count == 2)
+        #expect(results[0].matchSource == .fileContent)
+        #expect(results[1].matchSource == .fileContent)
+        // Zeroing content-only relevance falls back to alphabetical tie-breaking (notes_a.md first).
+        #expect(results.map(\.item.name) == ["notes_b.md", "notes_a.md"])
+        #expect(results[0].lexicalScore == results[1].lexicalScore)
+        #expect(results[0].score > results[1].score)
+    }
+
+    @Test("rankSpotlightCandidates applies multiword independent term coverage boost to content-only hits")
+    func spotlightContentOnlyMultiwordCoverageFallback() {
+        let syntheticHome = "/Users/test"
+        let sharedTimestamp: TimeInterval = 1_760_000_000
+
+        let candidates = [
+            SpotlightCandidate(
+                path: "/Users/test/Documents/misc/notes_a.pdf",
+                displayName: "notes_a.pdf",
+                kind: .file,
+                modifiedAt: sharedTimestamp,
+                lastUsedAt: sharedTimestamp,
+                kindLabel: "PDF Document",
+                contentRelevance: 0,
+                isFromFilenameQuery: false
+            ),
+            SpotlightCandidate(
+                path: "/Users/test/Documents/alpha/notes_b.pdf",
+                displayName: "notes_b.pdf",
+                kind: .file,
+                modifiedAt: sharedTimestamp,
+                lastUsedAt: sharedTimestamp,
+                kindLabel: "PDF Document",
+                contentRelevance: 0,
+                isFromFilenameQuery: false
+            ),
+        ]
+
+        let results = NSMetadataSpotlightBackend.rankSpotlightCandidates(
+            candidates,
+            query: ParsedQuery("alpha beta"),
+            limit: 10,
+            homeDirectory: syntheticHome,
+            now: sharedTimestamp + 3_600
+        )
+
+        #expect(results.count == 2)
+        #expect(results[0].matchSource == .fileContent)
+        #expect(results[1].matchSource == .fileContent)
+        // Removing path coverage boost falls back to alphabetical tie-breaking (notes_a.pdf first).
+        #expect(results.map(\.item.name) == ["notes_b.pdf", "notes_a.pdf"])
+        #expect(results[0].score > results[1].score)
+    }
+
+    @Test("mapMetadataItems maps kMDItemLastUsedDate for content-only multiword recency fallback")
+    func spotlightMetadataMappedLastUsedDateRecencyFallback() {
+        let syntheticHome = "/Users/test"
+        let now: TimeInterval = 1_760_000_000
+        let sameModified = Date(timeIntervalSince1970: now - 200 * 86_400)
+        let pathKey = kMDItemPath as String
+        let nameKey = kMDItemDisplayName as String
+        let typeKey = kMDItemContentTypeTree as String
+        let modifiedKey = kMDItemFSContentChangeDate as String
+        let lastUsedKey = kMDItemLastUsedDate as String
+
+        let stubQuery = StubMetadataQuery(
+            items: [
+                StubMetadataItem(
+                    attributes: [
+                        pathKey: "\(syntheticHome)/Documents/doc_a.pdf",
+                        nameKey: "doc_a.pdf",
+                        typeKey: ["com.adobe.pdf"],
+                        modifiedKey: sameModified,
+                        lastUsedKey: Date(timeIntervalSince1970: now - 180 * 86_400),
+                    ]
+                ),
+                StubMetadataItem(
+                    attributes: [
+                        pathKey: "\(syntheticHome)/Documents/doc_b.pdf",
+                        nameKey: "doc_b.pdf",
+                        typeKey: ["com.adobe.pdf"],
+                        modifiedKey: sameModified,
+                        lastUsedKey: Date(timeIntervalSince1970: now - 1 * 86_400),
+                    ]
+                ),
+            ]
+        )
+
+        let results = NSMetadataSpotlightBackend.mapMetadataItems(
+            from: stubQuery,
+            query: ParsedQuery("alpha beta"),
+            limit: 10,
+            isFromFilenameQuery: false,
+            homeDirectory: syntheticHome,
+            now: now
+        )
+
+        #expect(results.count == 2)
+        #expect(results[0].matchSource == .fileContent)
+        #expect(results[1].matchSource == .fileContent)
+        // Removing kMDItemLastUsedDate mapping or recency fallback puts doc_a.pdf first.
+        #expect(results.map(\.item.name) == ["doc_b.pdf", "doc_a.pdf"])
+        #expect(results[0].score > results[1].score)
+    }
+
+    @Test("rankSpotlightCandidates preserves diacritic filename provenance and outranks 25 content hits at limit 25")
+    func spotlightDiacriticFilenameProvenance() {
+        let syntheticHome = "/Users/test"
+        let now: TimeInterval = 1_760_000_000
+
+        var candidates: [SpotlightCandidate] = (0..<25).map { index in
+            SpotlightCandidate(
+                path: "\(syntheticHome)/Documents/content_\(index).pdf",
+                displayName: "content_\(index).pdf",
+                kind: .file,
+                modifiedAt: now,
+                kindLabel: "PDF Document",
+                contentRelevance: 0.95,
+                isFromFilenameQuery: false
+            )
+        }
+        candidates.append(
+            SpotlightCandidate(
+                path: "\(syntheticHome)/Documents/résumé.pdf",
+                displayName: "résumé.pdf",
+                kind: .file,
+                modifiedAt: now - 86_400,
+                kindLabel: "PDF Document",
+                contentRelevance: 0.0,
+                isFromFilenameQuery: true
+            )
+        )
+
+        let results = NSMetadataSpotlightBackend.rankSpotlightCandidates(
+            candidates,
+            query: ParsedQuery("resume"),
+            limit: 25,
+            homeDirectory: syntheticHome,
+            now: now
+        )
+
+        #expect(results.count == 25)
+        #expect(results[0].item.name == "résumé.pdf")
+        #expect(results[0].matchSource == .filename)
+        #expect(results[0].snippet == nil)
+        #expect(results[0].score > results[1].score)
+
+        // Also ensure diacritic folding classifies résumé.pdf as .filename even without filename-query flag.
+        let nonProvenanceResults = NSMetadataSpotlightBackend.rankSpotlightCandidates(
+            [
+                SpotlightCandidate(
+                    path: "\(syntheticHome)/Documents/résumé.pdf",
+                    displayName: "résumé.pdf",
+                    kind: .file,
+                    modifiedAt: now,
+                    kindLabel: "PDF Document",
+                    contentRelevance: 0.0,
+                    isFromFilenameQuery: false
+                ),
+            ],
+            query: ParsedQuery("resume"),
+            limit: 5,
+            homeDirectory: syntheticHome,
+            now: now
+        )
+        #expect(nonProvenanceResults.first?.matchSource == .filename)
+    }
+
+    @Test("extractCandidates scans past 10,500 excluded rows and reports hitRawLimit when ceiling prevents complete scan")
+    @MainActor
+    func spotlightRawScanStarvationAndPartialLimit() async throws {
+        let syntheticHome = "/Users/test"
+        let pathKey = kMDItemPath as String
+        let nameKey = kMDItemDisplayName as String
+        let predicate = try #require(NSMetadataSpotlightBackend.buildFilenamePredicate(for: ParsedQuery("target")))
+
+        // 1. 10,500 noise rows before 1 valid target must still return the target (no silent starvation).
+        var itemsWithTarget = (0..<10_500).map { index in
+            StubMetadataItem(
+                attributes: [
+                    pathKey: "\(syntheticHome)/Library/Caches/noise_\(index).plist",
+                    nameKey: "noise_\(index).plist",
+                ]
+            )
+        }
+        let targetPath = "\(syntheticHome)/Code/target.md"
+        itemsWithTarget.append(
+            StubMetadataItem(
+                attributes: [
+                    pathKey: targetPath,
+                    nameKey: "target.md",
+                ]
+            )
+        )
+        let targetQuery = StubMetadataQuery(items: itemsWithTarget)
+        let extractedTarget = NSMetadataSpotlightBackend.extractCandidates(
+            from: targetQuery,
+            limit: 25,
+            isFromFilenameQuery: true,
+            homeDirectory: syntheticHome
+        )
+        #expect(extractedTarget.candidates.count == 1)
+        #expect(extractedTarget.candidates[0].path == targetPath)
+        #expect(!extractedTarget.hitRawLimit)
+
+        // 2. Exceeding raw scan ceiling with 0 valid rows must return .partialLimit instead of .complete.
+        let noiseCount = NSMetadataSpotlightBackend.maxRawScanLimit + 100
+        let allNoise = (0..<noiseCount).map { index in
+            StubMetadataItem(
+                attributes: [
+                    pathKey: "\(syntheticHome)/Library/Caches/noise_\(index).plist",
+                    nameKey: "noise_\(index).plist",
+                ]
+            )
+        }
+        let noiseQuery = StubMetadataQuery(items: allNoise, startResult: true)
+        let session = NSMetadataSpotlightBackend.QuerySession(
+            query: ParsedQuery("target"),
+            predicate: predicate,
+            limit: 25,
+            isFromFilenameQuery: true,
+            timeoutSeconds: 5.0,
+            homeDirectory: syntheticHome,
+            queryFactory: { noiseQuery }
+        )
+        let response = await withCheckedContinuation { continuation in
+            let attached = session.attach(continuation: continuation)
+            #expect(attached)
+            session.startOnMainActor()
+            session.completeOnMainActor(status: .complete, collectResults: true)
+        }
+        #expect(response.status == .partialLimit)
+        #expect(response.matches.isEmpty)
+        #expect(noiseQuery.stopCallCount == 1)
+    }
+
+    @Test("QuerySession timeout stops query before reading results so pending rows flushed by stop() are returned")
+    @MainActor
+    func spotlightTimeoutStopsBeforeMapping() async throws {
+        let syntheticHome = "/Users/test"
+        let pathKey = kMDItemPath as String
+        let nameKey = kMDItemDisplayName as String
+        let predicate = try #require(NSMetadataSpotlightBackend.buildFilenamePredicate(for: ParsedQuery("flushed")))
+
+        let flushedItem = StubMetadataItem(
+            attributes: [
+                pathKey: "\(syntheticHome)/Code/flushed.md",
+                nameKey: "flushed.md",
+            ]
+        )
+        let stubQuery = StubMetadataQuery(
+            items: [],
+            startResult: true,
+            itemsRevealedOnStop: [flushedItem]
+        )
+        let session = NSMetadataSpotlightBackend.QuerySession(
+            query: ParsedQuery("flushed"),
+            predicate: predicate,
+            limit: 25,
+            isFromFilenameQuery: true,
+            timeoutSeconds: 5.0,
+            homeDirectory: syntheticHome,
+            queryFactory: { stubQuery }
+        )
+
+        let response = await withCheckedContinuation { continuation in
+            let attached = session.attach(continuation: continuation)
+            #expect(attached)
+            session.startOnMainActor()
+            session.completeOnMainActor(status: .timedOut, collectResults: true)
+        }
+        #expect(response.status == .timedOut)
+        #expect(response.matches.count == 1)
+        #expect(response.matches[0].item.name == "flushed.md")
+        #expect(stubQuery.stopCallCount == 1)
+    }
+
+    @Test("QuerySession gathering progress re-evaluates fresh snapshot after removals and front insertions")
+    @MainActor
+    func spotlightProgressNonAppendOnlySnapshot() async throws {
+        let syntheticHome = "/Users/test"
+        let pathKey = kMDItemPath as String
+        let nameKey = kMDItemDisplayName as String
+        let predicate = try #require(NSMetadataSpotlightBackend.buildFilenamePredicate(for: ParsedQuery("privacy")))
+
+        let acceptedItems = (0..<100).map { index in
+            StubMetadataItem(
+                attributes: [
+                    pathKey: "\(syntheticHome)/Code/privacy_\(index).md",
+                    nameKey: "privacy_\(index).md",
+                ]
+            )
+        }
+        let noiseItems = (0..<100).map { index in
+            StubMetadataItem(
+                attributes: [
+                    pathKey: "\(syntheticHome)/Library/Application Support/Noise/noise_\(index).plist",
+                    nameKey: "noise_\(index).plist",
+                ]
+            )
+        }
+
+        // (a) Replacing 100 accepted rows with 100 noise rows before the check must NOT complete early.
+        let replaceStub = StubMetadataQuery(items: acceptedItems, startResult: true)
+        let replaceSession = NSMetadataSpotlightBackend.QuerySession(
+            query: ParsedQuery("privacy"),
+            predicate: predicate,
+            limit: 25,
+            isFromFilenameQuery: true,
+            timeoutSeconds: 5.0,
+            homeDirectory: syntheticHome,
+            queryFactory: { replaceStub }
+        )
+        let replaceResponse = await withCheckedContinuation { continuation in
+            let attached = replaceSession.attach(continuation: continuation)
+            #expect(attached)
+            replaceSession.startOnMainActor()
+            // Before elapsed floor, check returns early.
+            replaceSession.handleGatheringProgressOnMainActor(
+                earlyAcceptedThreshold: 100,
+                now: CFAbsoluteTimeGetCurrent() + 0.05
+            )
+            // Replace accepted rows with noise rows.
+            replaceStub.replaceItems(noiseItems)
+            replaceSession.handleGatheringProgressOnMainActor(
+                earlyAcceptedThreshold: 100,
+                now: CFAbsoluteTimeGetCurrent() + 0.35
+            )
+            #expect(replaceStub.stopCallCount == 0)
+            replaceSession.completeOnMainActor(status: .timedOut, collectResults: true)
+        }
+        #expect(replaceResponse.status == .timedOut)
+        #expect(replaceResponse.matches.isEmpty)
+
+        // (b) Inserting 100 accepted rows ahead of 400 noise rows must complete early.
+        let initialNoise = (0..<400).map { index in
+            StubMetadataItem(
+                attributes: [
+                    pathKey: "\(syntheticHome)/Library/Application Support/Noise/file_\(index).plist",
+                    nameKey: "file_\(index).plist",
+                ]
+            )
+        }
+        let prependStub = StubMetadataQuery(items: initialNoise, startResult: true)
+        let prependSession = NSMetadataSpotlightBackend.QuerySession(
+            query: ParsedQuery("privacy"),
+            predicate: predicate,
+            limit: 25,
+            isFromFilenameQuery: true,
+            timeoutSeconds: 5.0,
+            homeDirectory: syntheticHome,
+            queryFactory: { prependStub }
+        )
+        let prependResponse = await withCheckedContinuation { continuation in
+            let attached = prependSession.attach(continuation: continuation)
+            #expect(attached)
+            prependSession.startOnMainActor()
+            let t0 = CFAbsoluteTimeGetCurrent()
+            prependSession.handleGatheringProgressOnMainActor(
+                earlyAcceptedThreshold: 100,
+                now: t0 + 0.35
+            )
+            #expect(prependStub.stopCallCount == 0)
+            prependStub.replaceItems(acceptedItems + initialNoise)
+            prependStub.resetResultReadCount()
+            prependSession.handleGatheringProgressOnMainActor(
+                earlyAcceptedThreshold: 100,
+                now: t0 + 0.50
+            )
+            #expect(prependStub.stopCallCount == 1)
+        }
+        #expect(prependResponse.status == .complete)
+        #expect(prependResponse.matches.count == 25)
+    }
+
+    @Test("QuerySession gathering progress stops scanning on threshold and immediately on cancellation")
+    @MainActor
+    func spotlightProgressStopsOnThresholdAndCancellation() async throws {
+        let syntheticHome = "/Users/test"
+        let pathKey = kMDItemPath as String
+        let nameKey = kMDItemDisplayName as String
+        let predicate = try #require(NSMetadataSpotlightBackend.buildFilenamePredicate(for: ParsedQuery("item")))
+
+        let validBatch = (0..<10_000).map { index in
+            StubMetadataItem(
+                attributes: [
+                    pathKey: "\(syntheticHome)/Code/item_\(index).md",
+                    nameKey: "item_\(index).md",
+                ]
+            )
+        }
+
+        // 1. Threshold hit on 10,000-row batch must stop scanning right at 100 (NOT 10,000).
+        let thresholdStub = StubMetadataQuery(items: validBatch, startResult: true)
+        let thresholdSession = NSMetadataSpotlightBackend.QuerySession(
+            query: ParsedQuery("item"),
+            predicate: predicate,
+            limit: 25,
+            isFromFilenameQuery: true,
+            timeoutSeconds: 5.0,
+            homeDirectory: syntheticHome,
+            queryFactory: { thresholdStub }
+        )
+        let thresholdResponse = await withCheckedContinuation { continuation in
+            let attached = thresholdSession.attach(continuation: continuation)
+            #expect(attached)
+            thresholdSession.startOnMainActor()
+            thresholdSession.handleGatheringProgressOnMainActor(
+                earlyAcceptedThreshold: 100,
+                now: CFAbsoluteTimeGetCurrent() + 0.35
+            )
+            // Progress check stopped at 100 rows; collection reads at most maxAccepted (300) rows.
+            #expect(thresholdStub.stopCallCount == 1)
+            #expect(thresholdStub.resultReadCount <= 400)
+        }
+        #expect(thresholdResponse.status == .complete)
+        #expect(thresholdResponse.matches.count == 25)
+
+        // 2. Cancellation during read #0 must stop before read #1 (1 read, not 10,000).
+        var cancelSessionRef: NSMetadataSpotlightBackend.QuerySession?
+        let cancelOnFirstReadStub = StubMetadataQuery(
+            items: validBatch,
+            startResult: true,
+            onResultRead: { idx in
+                if idx == 0 {
+                    cancelSessionRef?.cancel()
+                }
+            }
+        )
+        let cancelSession = NSMetadataSpotlightBackend.QuerySession(
+            query: ParsedQuery("item"),
+            predicate: predicate,
+            limit: 25,
+            isFromFilenameQuery: true,
+            timeoutSeconds: 5.0,
+            homeDirectory: syntheticHome,
+            queryFactory: { cancelOnFirstReadStub }
+        )
+        cancelSessionRef = cancelSession
+        let cancelResponse = await withCheckedContinuation { continuation in
+            let attached = cancelSession.attach(continuation: continuation)
+            #expect(attached)
+            cancelSession.startOnMainActor()
+            cancelSession.handleGatheringProgressOnMainActor(
+                earlyAcceptedThreshold: 100,
+                now: CFAbsoluteTimeGetCurrent() + 0.35
+            )
+        }
+        #expect(cancelResponse.status == .cancelled)
+        #expect(cancelOnFirstReadStub.resultReadCount == 1)
+    }
+
+    @Test("Split-query cancellation discards stale matches and returns empty .cancelled response")
+    func spotlightSplitQueryCancellationDiscardsStaleMatches() async {
+        let sampleMatch = SearchMatch(
+            id: "spotlight:/Users/test/Code/report.md",
+            item: IndexedItem(id: -1, path: "/Users/test/Code/report.md", name: "report.md", kind: .file),
+            score: 400,
+            lexicalScore: 360,
+            matchSource: .filename
+        )
+        let filenameDone = AtomicFlag(false)
+
+        let backend = NSMetadataSpotlightBackend(timeoutSeconds: 5.0) { _, _, _, isFromFilenameQuery in
+            if isFromFilenameQuery {
+                filenameDone.set(true)
+                return SpotlightSearchResponse(matches: [sampleMatch], status: .complete)
+            }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            return SpotlightSearchResponse(matches: [], status: .cancelled)
+        }
+
+        let task = Task {
+            await backend.searchWithStatus(query: ParsedQuery("report"), limit: 25)
+        }
+
+        for _ in 0..<100 where !filenameDone.get() {
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+        #expect(filenameDone.get())
+        task.cancel()
+
+        let response = await task.value
+        #expect(response.status == .cancelled)
+        #expect(response.matches.isEmpty)
+    }
+
+    @Test("searchStreaming delivers filename matches incrementally before content query completes")
+    func spotlightStreamingDeliversFilenameFirst() async {
+        let fnMatch = SearchMatch(
+            id: "spotlight:/Users/test/Code/report.md",
+            item: IndexedItem(id: -1, path: "/Users/test/Code/report.md", name: "report.md", kind: .file),
+            score: 400,
+            lexicalScore: 360,
+            matchSource: .filename
+        )
+        let contentMatch = SearchMatch(
+            id: "spotlight:/Users/test/Code/notes.md",
+            item: IndexedItem(id: -2, path: "/Users/test/Code/notes.md", name: "notes.md", kind: .file),
+            score: 200,
+            lexicalScore: 0,
+            snippet: "Matched in file content",
+            matchSource: .fileContent
+        )
+        let contentFinished = AtomicFlag(false)
+        let partialDeliveredBeforeContent = AtomicFlag(false)
+
+        let backend = NSMetadataSpotlightBackend(timeoutSeconds: 5.0) { _, _, _, isFromFilenameQuery in
+            if isFromFilenameQuery {
+                return SpotlightSearchResponse(matches: [fnMatch], status: .complete)
+            }
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            contentFinished.set(true)
+            return SpotlightSearchResponse(matches: [contentMatch], status: .complete)
+        }
+
+        let finalResponse = await backend.searchStreaming(
+            query: ParsedQuery("report"),
+            limit: 25
+        ) { partial in
+            if !contentFinished.get() && partial.matches.map(\.id) == [fnMatch.id] {
+                partialDeliveredBeforeContent.set(true)
+            }
+        }
+
+        #expect(partialDeliveredBeforeContent.get())
+        #expect(finalResponse.status == .complete)
+        #expect(finalResponse.matches.count == 2)
+    }
+
+    @Test("combineStatuses, systemSetting skipping, and SpotlightFooterFormatter never disguise partial failures as plain mds")
+    func spotlightPartialStatusesAndFooterAttribution() async {
+        let settingsMatches = (0..<5).map { idx in
+            SearchMatch(
+                id: "settings:\(idx)",
+                item: IndexedItem(id: Int64(-100 - idx), path: "x-apple.systempreferences:\(idx)", name: "Setting \(idx)", kind: .systemSetting),
+                score: 500,
+                matchSource: .systemSetting
+            )
+        }
+        let metadataHit = SearchMatch(
+            id: "spotlight:/Users/test/Code/doc.md",
+            item: IndexedItem(id: -1, path: "/Users/test/Code/doc.md", name: "doc.md", kind: .file),
+            score: 400,
+            matchSource: .filename
+        )
+
+        // 1. Complete empty + unavailable -> .partialUnavailable
+        let partialUnavailableStatus = NSMetadataSpotlightBackend.combineStatuses(
+            filename: .complete,
+            content: .unavailable,
+            taskCancelled: false
+        )
+        #expect(partialUnavailableStatus == .partialUnavailable)
+        let partialUnavailableFooter = SpotlightFooterFormatter.rightText(
+            matches: settingsMatches,
+            elapsedMilliseconds: 1.2,
+            status: partialUnavailableStatus,
+            isSearching: false,
+            hasQuery: true
+        )
+        #expect(partialUnavailableFooter.contains("settings"))
+        #expect(partialUnavailableFooter.contains("partial"))
+        #expect(partialUnavailableFooter.contains("unavailable"))
+        #expect(!partialUnavailableFooter.contains("mds"))
+
+        // 2. Complete (1 hit) + timedOut -> .partialTimeout
+        let partialTimeoutStatus = NSMetadataSpotlightBackend.combineStatuses(
+            filename: .complete,
+            content: .timedOut,
+            taskCancelled: false
+        )
+        #expect(partialTimeoutStatus == .partialTimeout)
+        let partialTimeoutFooter = SpotlightFooterFormatter.rightText(
+            matches: [metadataHit] + settingsMatches,
+            elapsedMilliseconds: 650.0,
+            status: partialTimeoutStatus,
+            isSearching: false,
+            hasQuery: true
+        )
+        #expect(partialTimeoutFooter.contains("6 hits"))
+        #expect(partialTimeoutFooter.contains("mds"))
+        #expect(partialTimeoutFooter.contains("settings"))
+        #expect(partialTimeoutFooter.contains("timed out"))
+
+        // 3. Timed out (1 hit) + timed out -> .timedOut
+        let bothTimedOutStatus = NSMetadataSpotlightBackend.combineStatuses(
+            filename: .timedOut,
+            content: .timedOut,
+            taskCancelled: false
+        )
+        #expect(bothTimedOutStatus == .timedOut)
+        let bothTimedOutFooter = SpotlightFooterFormatter.rightText(
+            matches: [metadataHit] + settingsMatches,
+            elapsedMilliseconds: 650.0,
+            status: bothTimedOutStatus,
+            isSearching: false,
+            hasQuery: true
+        )
+        #expect(bothTimedOutFooter.contains("6 hits"))
+        #expect(bothTimedOutFooter.contains("timed out"))
+
+        // 4. Both unavailable -> .unavailable
+        #expect(
+            NSMetadataSpotlightBackend.combineStatuses(
+                filename: .unavailable,
+                content: .unavailable,
+                taskCancelled: false
+            ) == .unavailable
+        )
+
+        // 5. settings:bluetooth skips metadata queries completely -> .skipped, never mds.
+        let queryRunCount = AtomicInt(0)
+        let skippingBackend = NSMetadataSpotlightBackend(timeoutSeconds: 5.0) { _, _, _, _ in
+            _ = queryRunCount.increment()
+            return SpotlightSearchResponse(matches: [], status: .complete)
+        }
+        let skippedResponse = await skippingBackend.searchWithStatus(
+            query: ParsedQuery("settings:bluetooth"),
+            limit: 25
+        )
+        #expect(skippedResponse.status == .skipped)
+        #expect(skippedResponse.matches.isEmpty)
+        #expect(queryRunCount.get() == 0)
+        let skippedFooter = SpotlightFooterFormatter.rightText(
+            matches: settingsMatches + [settingsMatches[0], settingsMatches[1]],
+            elapsedMilliseconds: 1.0,
+            status: .skipped,
+            isSearching: false,
+            hasQuery: true
+        )
+        #expect(skippedFooter.contains("7 hits"))
+        #expect(skippedFooter.contains("settings"))
+        #expect(!skippedFooter.contains("mds"))
     }
 
     @Test("rankSpotlightCandidates strips noise and ranks display-name matches above content-only hits")
@@ -366,7 +1101,8 @@ struct SpotlightRelevanceAndOOVTests {
         #expect(preCancelResponse.status == .cancelled)
         #expect(preCancelResponse.matches.isEmpty)
 
-        // 2. Gathering cancellation resumes once with .cancelled and tears down query.
+        // 2. Gathering cancellation resumes once with .cancelled and tears down query (stop called exactly once
+        // strictly from cancellation, BEFORE any separate late completion call).
         let gatheringStub = StubMetadataQuery(items: [], startResult: true)
         let gatheringSession = NSMetadataSpotlightBackend.QuerySession(
             query: ParsedQuery("privacy"),
@@ -381,12 +1117,17 @@ struct SpotlightRelevanceAndOOVTests {
             #expect(attached)
             gatheringSession.startOnMainActor()
             gatheringSession.cancel()
-            // Second completion call after cancellation must be a no-op.
-            gatheringSession.completeOnMainActor(status: .complete, collectResults: false)
+        }
+        for _ in 0..<50 where gatheringStub.stopCallCount == 0 {
+            await Task.yield()
         }
         #expect(gatheringResponse.status == .cancelled)
         #expect(gatheringResponse.matches.isEmpty)
         #expect(gatheringStub.startCalled)
+        #expect(gatheringStub.stopCallCount == 1)
+        // Late completion after cancellation must be a no-op and must not call stop() a second time.
+        gatheringSession.completeOnMainActor(status: .complete, collectResults: false)
+        #expect(gatheringStub.stopCallCount == 1)
 
         // 3. Double completeOnMainActor resumes exactly once with the first status.
         let doubleCompleteStub = StubMetadataQuery(items: [], startResult: true)

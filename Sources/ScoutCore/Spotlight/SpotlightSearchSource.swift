@@ -128,9 +128,13 @@ public struct InstalledLauncherRegistry: Sendable {
 
 public enum SpotlightBackendStatus: String, Sendable, Equatable {
     case complete
+    case partialLimit
+    case partialTimeout
+    case partialUnavailable
     case timedOut
     case unavailable
     case cancelled
+    case skipped
 }
 
 public struct SpotlightSearchResponse: Sendable {
@@ -143,15 +147,110 @@ public struct SpotlightSearchResponse: Sendable {
     }
 }
 
+public enum SpotlightFooterFormatter {
+    public static func rightText(
+        matches: [SearchMatch],
+        elapsedMilliseconds: Double,
+        status: SpotlightBackendStatus,
+        isSearching: Bool,
+        hasQuery: Bool
+    ) -> String {
+        if isSearching {
+            if !matches.isEmpty && hasQuery {
+                let formattedMs = String(format: "%.1f ms", elapsedMilliseconds)
+                let count = matches.count
+                let hitLabel = count == 1 ? "1 hit" : "\(count) hits"
+                let source = sourceLabel(for: matches, fallback: "mds")
+                return "\(hitLabel) · \(formattedMs) · \(source) · searching…"
+            }
+            return "Searching · mds"
+        }
+
+        guard hasQuery else {
+            return "mds"
+        }
+
+        let formattedMs = String(format: "%.1f ms", elapsedMilliseconds)
+        let count = matches.count
+        let hitLabel = count == 1 ? "1 hit" : "\(count) hits"
+        let hasMetadataMatches = matches.contains { $0.matchSource != .systemSetting }
+        let hasSettingsMatches = matches.contains { $0.matchSource == .systemSetting }
+        let source = sourceLabel(for: matches, fallback: status == .skipped ? "settings" : "mds")
+
+        switch status {
+        case .skipped:
+            return "\(hitLabel) · \(formattedMs) · settings"
+        case .unavailable:
+            if count == 0 {
+                return "\(formattedMs) · Spotlight metadata unavailable"
+            }
+            if hasSettingsMatches && !hasMetadataMatches {
+                return "\(hitLabel) · \(formattedMs) · settings · Spotlight unavailable"
+            }
+            return "\(hitLabel) · \(formattedMs) · \(source) · Spotlight unavailable"
+        case .partialUnavailable:
+            if count == 0 {
+                return "\(formattedMs) · Spotlight partial (unavailable)"
+            }
+            return "\(hitLabel) · \(formattedMs) · \(source) · Spotlight partial (unavailable)"
+        case .timedOut:
+            if count == 0 {
+                return "\(formattedMs) · Spotlight timed out"
+            }
+            return "\(hitLabel) · \(formattedMs) · \(source) · Spotlight timed out"
+        case .partialTimeout:
+            if count == 0 {
+                return "\(formattedMs) · partial · timed out"
+            }
+            return "\(hitLabel) · \(formattedMs) · \(source) · partial · timed out"
+        case .partialLimit:
+            if count == 0 {
+                return "\(formattedMs) · Spotlight partial (limit)"
+            }
+            return "\(hitLabel) · \(formattedMs) · \(source) · partial"
+        case .complete, .cancelled:
+            return "\(hitLabel) · \(formattedMs) · \(source)"
+        }
+    }
+
+    private static func sourceLabel(for matches: [SearchMatch], fallback: String) -> String {
+        let hasMetadataMatches = matches.contains { $0.matchSource != .systemSetting }
+        let hasSettingsMatches = matches.contains { $0.matchSource == .systemSetting }
+        switch (hasMetadataMatches, hasSettingsMatches) {
+        case (true, true):
+            return "mds · settings"
+        case (true, false):
+            return "mds"
+        case (false, true):
+            return "settings"
+        case (false, false):
+            return fallback
+        }
+    }
+}
+
 public protocol SpotlightMetadataBackend: Sendable {
     func search(query: ParsedQuery, limit: Int) async -> [SearchMatch]
     func searchWithStatus(query: ParsedQuery, limit: Int) async -> SpotlightSearchResponse
+    func searchStreaming(
+        query: ParsedQuery,
+        limit: Int,
+        onPartial: @Sendable (SpotlightSearchResponse) -> Void
+    ) async -> SpotlightSearchResponse
 }
 
 public extension SpotlightMetadataBackend {
     func searchWithStatus(query: ParsedQuery, limit: Int) async -> SpotlightSearchResponse {
         let matches = await search(query: query, limit: limit)
         return SpotlightSearchResponse(matches: matches, status: .complete)
+    }
+
+    func searchStreaming(
+        query: ParsedQuery,
+        limit: Int,
+        onPartial: @Sendable (SpotlightSearchResponse) -> Void
+    ) async -> SpotlightSearchResponse {
+        await searchWithStatus(query: query, limit: limit)
     }
 }
 
@@ -166,6 +265,7 @@ public struct SpotlightCandidate: Sendable, Hashable {
     public let size: Int64
     public let kindLabel: String
     public let contentRelevance: Double
+    public let isFromFilenameQuery: Bool
 
     public init(
         path: String,
@@ -175,7 +275,8 @@ public struct SpotlightCandidate: Sendable, Hashable {
         lastUsedAt: TimeInterval = 0,
         size: Int64 = 0,
         kindLabel: String = "",
-        contentRelevance: Double = 0
+        contentRelevance: Double = 0,
+        isFromFilenameQuery: Bool = false
     ) {
         self.path = path
         self.displayName = displayName
@@ -185,11 +286,26 @@ public struct SpotlightCandidate: Sendable, Hashable {
         self.size = size
         self.kindLabel = kindLabel
         self.contentRelevance = contentRelevance
+        self.isFromFilenameQuery = isFromFilenameQuery
     }
 }
 
 public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchecked Sendable {
+    typealias QueryRunner = @Sendable (
+        _ query: ParsedQuery,
+        _ predicate: NSPredicate,
+        _ limit: Int,
+        _ isFromFilenameQuery: Bool
+    ) async -> SpotlightSearchResponse
+
+    struct ExtractedCandidates: Sendable {
+        let candidates: [SpotlightCandidate]
+        let hitRawLimit: Bool
+        let cancelled: Bool
+    }
+
     public let timeoutSeconds: TimeInterval
+    private let customQueryRunner: QueryRunner?
 
     private static let defaultSearchScopes: [String] = [
         NSMetadataQueryUserHomeScope,
@@ -211,14 +327,21 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
         "/target/release/",
     ]
 
-    static let maxRawScanLimit = 10_000
+    static let maxRawScanLimit = 25_000
     static let earlyCompletionMinElapsedSeconds: TimeInterval = 0.25
+    static let progressThrottleSeconds: TimeInterval = 0.10
 
     private static let applicationContentType = "com.apple.application-bundle"
     private static let folderContentType = "public.folder"
 
     public init(timeoutSeconds: TimeInterval = 0.65) {
         self.timeoutSeconds = timeoutSeconds
+        self.customQueryRunner = nil
+    }
+
+    init(timeoutSeconds: TimeInterval = 0.65, queryRunner: @escaping QueryRunner) {
+        self.timeoutSeconds = timeoutSeconds
+        self.customQueryRunner = queryRunner
     }
 
     public static func isNoisePath(_ path: String, homeDirectory: String = NSHomeDirectory()) -> Bool {
@@ -293,20 +416,36 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
             )
 
             let fuzzy = FuzzyMatcher.score(prepared: prepared, item: item)
-            let matchedInName = fuzzy.map { !$0.matchedRanges.isEmpty } ?? false
+            let matchedInNameViaFuzzy = fuzzy.map { !$0.matchedRanges.isEmpty } ?? false
+            let matchedInNameViaDiacritics = !matchedInNameViaFuzzy
+                && foldedTermsMatchName(terms: terms, displayName: displayName)
+            let treatAsFilenameMatch = matchedInNameViaFuzzy
+                || matchedInNameViaDiacritics
+                || candidate.isFromFilenameQuery
 
             // MDQuery.h:955-979 omits content relevance for multiple kMDItemTextContent predicates.
             // Fall back deterministically to multi-term filename/path coverage + recency decay.
             let fallbackBoost: Double
             if isMultiWord && relevance == 0 {
-                let lowerName = displayName.lowercased()
-                let lowerParent = (path as NSString).deletingLastPathComponent.lowercased()
+                let foldedName = displayName.folding(
+                    options: [.caseInsensitive, .diacriticInsensitive],
+                    locale: .current
+                )
+                let foldedParent = (path as NSString).deletingLastPathComponent.folding(
+                    options: [.caseInsensitive, .diacriticInsensitive],
+                    locale: .current
+                )
                 var filenameHits = 0
                 var pathHits = 0
                 for term in terms {
-                    if lowerName.contains(term) {
+                    let foldedTerm = term.folding(
+                        options: [.caseInsensitive, .diacriticInsensitive],
+                        locale: .current
+                    )
+                    guard !foldedTerm.isEmpty else { continue }
+                    if foldedName.contains(foldedTerm) {
                         filenameHits += 1
-                    } else if lowerParent.contains(term) {
+                    } else if foldedParent.contains(foldedTerm) {
                         pathHits += 1
                     }
                 }
@@ -333,15 +472,28 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
             let score: Double
             let lexicalScore: Double
 
-            if matchedInName, let fuzzy {
+            if treatAsFilenameMatch {
+                let baseLexical: Double
+                if let fuzzy, matchedInNameViaFuzzy {
+                    baseLexical = fuzzy.score
+                    matchedRanges = fuzzy.matchedRanges
+                } else if matchedInNameViaDiacritics {
+                    baseLexical = diacriticFilenameScore(
+                        displayName: displayName,
+                        query: query.trimmed
+                    )
+                    matchedRanges = diacriticMatchedRanges(in: displayName, terms: terms)
+                } else {
+                    baseLexical = max(fuzzy?.score ?? 0, 320.0)
+                    matchedRanges = fuzzy?.matchedRanges ?? []
+                }
                 matchSource = candidate.kind == .application ? .application : .filename
-                matchedRanges = fuzzy.matchedRanges
                 snippet = nil
-                score = fuzzy.score
+                score = baseLexical
                     + (candidate.kind == .application ? 180.0 : 40.0)
                     + relevance * 60.0
                     + fallbackBoost
-                lexicalScore = fuzzy.score
+                lexicalScore = baseLexical
             } else {
                 matchSource = .fileContent
                 matchedRanges = []
@@ -465,59 +617,113 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
         return escaped
     }
 
+    private enum SplitQueryKind: Sendable {
+        case filename
+        case content
+    }
+
     public func search(query: ParsedQuery, limit: Int) async -> [SearchMatch] {
         await searchWithStatus(query: query, limit: limit).matches
     }
 
     public func searchWithStatus(query: ParsedQuery, limit: Int) async -> SpotlightSearchResponse {
+        await searchStreaming(query: query, limit: limit, onPartial: { _ in })
+    }
+
+    public func searchStreaming(
+        query: ParsedQuery,
+        limit: Int,
+        onPartial: @Sendable (SpotlightSearchResponse) -> Void
+    ) async -> SpotlightSearchResponse {
         guard !Task.isCancelled else {
             return SpotlightSearchResponse(matches: [], status: .cancelled)
         }
+        if query.kindFilter == .systemSetting {
+            return SpotlightSearchResponse(matches: [], status: .skipped)
+        }
         guard limit > 0,
-              let filenamePredicate = Self.buildFilenamePredicate(for: query),
-              let contentPredicate = Self.buildPredicate(for: query)
+              Self.buildFilenamePredicate(for: query) != nil,
+              Self.buildPredicate(for: query) != nil
         else {
             return SpotlightSearchResponse(matches: [], status: .complete)
         }
 
-        async let filenameResponse = runQuery(
-            query: query,
-            predicate: filenamePredicate,
-            limit: limit
-        )
-        async let contentResponse = runQuery(
-            query: query,
-            predicate: contentPredicate,
-            limit: limit
+        let runner: QueryRunner = customQueryRunner ?? { [timeoutSeconds] query, predicate, limit, isFromFilenameQuery in
+            await Self.executeQuerySession(
+                query: query,
+                predicate: predicate,
+                limit: limit,
+                isFromFilenameQuery: isFromFilenameQuery,
+                timeoutSeconds: timeoutSeconds
+            )
+        }
+
+        var fnResp: SpotlightSearchResponse?
+        var ctResp: SpotlightSearchResponse?
+
+        await withTaskGroup(of: (SplitQueryKind, SpotlightSearchResponse).self) { group in
+            group.addTask {
+                guard let predicate = Self.buildFilenamePredicate(for: query) else {
+                    return (.filename, SpotlightSearchResponse(matches: [], status: .complete))
+                }
+                let response = await runner(query, predicate, limit, true)
+                return (.filename, response)
+            }
+            group.addTask {
+                guard let predicate = Self.buildPredicate(for: query) else {
+                    return (.content, SpotlightSearchResponse(matches: [], status: .complete))
+                }
+                let response = await runner(query, predicate, limit, false)
+                return (.content, response)
+            }
+
+            for await (kind, response) in group {
+                switch kind {
+                case .filename:
+                    fnResp = response
+                    if ctResp == nil && !Task.isCancelled && response.status != .cancelled {
+                        onPartial(response)
+                    }
+                case .content:
+                    ctResp = response
+                }
+            }
+        }
+
+        let resolvedFilename = fnResp ?? SpotlightSearchResponse(matches: [], status: .cancelled)
+        let resolvedContent = ctResp ?? SpotlightSearchResponse(matches: [], status: .cancelled)
+
+        let mergedStatus = Self.combineStatuses(
+            filename: resolvedFilename.status,
+            content: resolvedContent.status,
+            taskCancelled: Task.isCancelled
         )
 
-        let fnResp = await filenameResponse
-        let ctResp = await contentResponse
+        if mergedStatus == .cancelled {
+            return SpotlightSearchResponse(matches: [], status: .cancelled)
+        }
 
         let mergedMatches = Self.mergeMatches(
-            primary: fnResp.matches,
-            secondary: ctResp.matches,
+            primary: resolvedFilename.matches,
+            secondary: resolvedContent.matches,
             limit: limit
-        )
-        let mergedStatus = Self.mergeStatuses(
-            fnResp.status,
-            ctResp.status,
-            hasMatches: !mergedMatches.isEmpty,
-            taskCancelled: Task.isCancelled
         )
 
         return SpotlightSearchResponse(matches: mergedMatches, status: mergedStatus)
     }
 
-    private func runQuery(
+    private static func executeQuerySession(
         query: ParsedQuery,
         predicate: NSPredicate,
-        limit: Int
+        limit: Int,
+        isFromFilenameQuery: Bool,
+        timeoutSeconds: TimeInterval
     ) async -> SpotlightSearchResponse {
         let session = QuerySession(
             query: query,
             predicate: predicate,
             limit: limit,
+            isFromFilenameQuery: isFromFilenameQuery,
             timeoutSeconds: timeoutSeconds
         )
 
@@ -575,28 +781,42 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
         return merged
     }
 
-    static func mergeStatuses(
-        _ lhs: SpotlightBackendStatus,
-        _ rhs: SpotlightBackendStatus,
-        hasMatches: Bool,
+    static func combineStatuses(
+        filename lhs: SpotlightBackendStatus,
+        content rhs: SpotlightBackendStatus,
         taskCancelled: Bool
     ) -> SpotlightBackendStatus {
-        if taskCancelled {
+        if taskCancelled || lhs == .cancelled || rhs == .cancelled {
             return .cancelled
         }
-        if !hasMatches && (lhs == .timedOut || rhs == .timedOut) {
+        if lhs == .skipped && rhs == .skipped {
+            return .skipped
+        }
+        if lhs == .skipped { return rhs }
+        if rhs == .skipped { return lhs }
+
+        if lhs == .unavailable && rhs == .unavailable {
+            return .unavailable
+        }
+        if lhs == .unavailable || rhs == .unavailable {
+            return .partialUnavailable
+        }
+        if lhs == .timedOut && rhs == .timedOut {
             return .timedOut
-        }
-        if lhs == .complete || rhs == .complete {
-            return .complete
-        }
-        if lhs == .cancelled || rhs == .cancelled {
-            return .cancelled
         }
         if lhs == .timedOut || rhs == .timedOut {
-            return .timedOut
+            return .partialTimeout
         }
-        return .unavailable
+        if lhs == .partialUnavailable || rhs == .partialUnavailable {
+            return .partialUnavailable
+        }
+        if lhs == .partialTimeout || rhs == .partialTimeout {
+            return .partialTimeout
+        }
+        if lhs == .partialLimit || rhs == .partialLimit {
+            return .partialLimit
+        }
+        return .complete
     }
 
     private static func sortMatches(_ matches: inout [SearchMatch]) {
@@ -610,15 +830,90 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
         }
     }
 
-    static func mapMetadataItems(
+    private static func foldedTermsMatchName(terms: [String], displayName: String) -> Bool {
+        guard !terms.isEmpty else { return false }
+        let foldedName = displayName.folding(
+            options: [.caseInsensitive, .diacriticInsensitive],
+            locale: .current
+        )
+        return terms.allSatisfy { term in
+            let foldedTerm = term.folding(
+                options: [.caseInsensitive, .diacriticInsensitive],
+                locale: .current
+            )
+            return !foldedTerm.isEmpty && foldedName.contains(foldedTerm)
+        }
+    }
+
+    private static func diacriticFilenameScore(displayName: String, query: String) -> Double {
+        let foldedName = displayName.folding(
+            options: [.caseInsensitive, .diacriticInsensitive],
+            locale: .current
+        )
+        let foldedQuery = query.folding(
+            options: [.caseInsensitive, .diacriticInsensitive],
+            locale: .current
+        )
+        if foldedName == foldedQuery {
+            return 700.0
+        }
+        let stem = (displayName as NSString).deletingPathExtension.folding(
+            options: [.caseInsensitive, .diacriticInsensitive],
+            locale: .current
+        )
+        if stem == foldedQuery {
+            return 660.0
+        }
+        if foldedName.hasPrefix(foldedQuery) {
+            return 580.0
+        }
+        return 400.0
+    }
+
+    private static func diacriticMatchedRanges(in displayName: String, terms: [String]) -> [MatchedRange] {
+        guard !displayName.isEmpty, !terms.isEmpty else { return [] }
+        var rawRanges: [MatchedRange] = []
+        let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+        for term in terms where !term.isEmpty {
+            if let range = displayName.range(of: term, options: options) {
+                let lower = displayName.distance(from: displayName.startIndex, to: range.lowerBound)
+                let upper = displayName.distance(from: displayName.startIndex, to: range.upperBound)
+                if lower < upper {
+                    rawRanges.append(MatchedRange(lowerBound: lower, upperBound: upper))
+                }
+            }
+        }
+        guard !rawRanges.isEmpty else { return [] }
+        rawRanges.sort { lhs, rhs in
+            if lhs.lowerBound != rhs.lowerBound { return lhs.lowerBound < rhs.lowerBound }
+            return lhs.upperBound < rhs.upperBound
+        }
+        var coalesced: [MatchedRange] = [rawRanges[0]]
+        for next in rawRanges.dropFirst() {
+            let last = coalesced[coalesced.count - 1]
+            if next.lowerBound <= last.upperBound {
+                coalesced[coalesced.count - 1] = MatchedRange(
+                    lowerBound: last.lowerBound,
+                    upperBound: max(last.upperBound, next.upperBound)
+                )
+            } else {
+                coalesced.append(next)
+            }
+        }
+        return coalesced
+    }
+
+    static func extractCandidates(
         from metadataQuery: NSMetadataQuery,
-        query: ParsedQuery,
         limit: Int,
+        isFromFilenameQuery: Bool = false,
         homeDirectory: String = NSHomeDirectory(),
-        now: TimeInterval = Date().timeIntervalSince1970
-    ) -> [SearchMatch] {
+        isCancelled: () -> Bool = { false }
+    ) -> ExtractedCandidates {
         let count = metadataQuery.resultCount
-        guard count > 0, limit > 0 else { return [] }
+        guard count > 0, limit > 0 else {
+            return ExtractedCandidates(candidates: [], hitRawLimit: false, cancelled: false)
+        }
 
         let maxAccepted = max(limit * 12, 300)
         let maxRawScan = min(count, maxRawScanLimit)
@@ -637,6 +932,9 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
         var seenPaths: Set<String> = []
 
         for index in 0..<maxRawScan {
+            if isCancelled() {
+                return ExtractedCandidates(candidates: [], hitRawLimit: false, cancelled: true)
+            }
             if candidates.count >= maxAccepted {
                 break
             }
@@ -685,13 +983,32 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
                     lastUsedAt: lastUsedAt,
                     size: size,
                     kindLabel: kindLabel,
-                    contentRelevance: relevance
+                    contentRelevance: relevance,
+                    isFromFilenameQuery: isFromFilenameQuery
                 )
             )
         }
 
+        let hitRawLimit = (maxRawScan < count) && (candidates.count < maxAccepted)
+        return ExtractedCandidates(candidates: candidates, hitRawLimit: hitRawLimit, cancelled: false)
+    }
+
+    static func mapMetadataItems(
+        from metadataQuery: NSMetadataQuery,
+        query: ParsedQuery,
+        limit: Int,
+        isFromFilenameQuery: Bool = false,
+        homeDirectory: String = NSHomeDirectory(),
+        now: TimeInterval = Date().timeIntervalSince1970
+    ) -> [SearchMatch] {
+        let extracted = extractCandidates(
+            from: metadataQuery,
+            limit: limit,
+            isFromFilenameQuery: isFromFilenameQuery,
+            homeDirectory: homeDirectory
+        )
         return rankSpotlightCandidates(
-            candidates,
+            extracted.candidates,
             query: query,
             limit: limit,
             homeDirectory: homeDirectory,
@@ -720,6 +1037,7 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
         private enum State {
             case pending
             case attached(CheckedContinuation<SpotlightSearchResponse, Never>)
+            case finalizing(CheckedContinuation<SpotlightSearchResponse, Never>)
             case cancelledBeforeAttach
             case finished
         }
@@ -727,6 +1045,7 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
         private let query: ParsedQuery
         private let predicate: NSPredicate
         private let limit: Int
+        private let isFromFilenameQuery: Bool
         private let timeoutSeconds: TimeInterval
         private let homeDirectory: String
         private let queryFactory: @MainActor @Sendable () -> NSMetadataQuery
@@ -741,15 +1060,14 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
         private var finishObserver: NSObjectProtocol?
         private var progressObserver: NSObjectProtocol?
         private var startTime: CFAbsoluteTime = 0
+        private var lastProgressCheckTime: CFAbsoluteTime = 0
         private var timeoutWorkItem: DispatchWorkItem?
-        private var lastInspectedIndex = 0
-        private var acceptedNonNoiseCount = 0
-        private var seenProgressPaths: Set<String> = []
 
         init(
             query: ParsedQuery,
             predicate: NSPredicate,
             limit: Int,
+            isFromFilenameQuery: Bool = false,
             timeoutSeconds: TimeInterval,
             homeDirectory: String = NSHomeDirectory(),
             queryFactory: @escaping @MainActor @Sendable () -> NSMetadataQuery = { NSMetadataQuery() }
@@ -757,9 +1075,21 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
             self.query = query
             self.predicate = predicate
             self.limit = limit
+            self.isFromFilenameQuery = isFromFilenameQuery
             self.timeoutSeconds = max(0, timeoutSeconds)
             self.homeDirectory = homeDirectory
             self.queryFactory = queryFactory
+        }
+
+        private func isCancelledOrFinished() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            switch state {
+            case .cancelledBeforeAttach, .finished:
+                return true
+            case .pending, .attached, .finalizing:
+                return false
+            }
         }
 
         func attach(continuation: CheckedContinuation<SpotlightSearchResponse, Never>) -> Bool {
@@ -769,7 +1099,7 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
                 state = .attached(continuation)
                 lock.unlock()
                 return true
-            case .cancelledBeforeAttach, .finished, .attached:
+            case .cancelledBeforeAttach, .finished, .attached, .finalizing:
                 lock.unlock()
                 continuation.resume(returning: SpotlightSearchResponse(matches: [], status: .cancelled))
                 return false
@@ -787,7 +1117,7 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
                 }
                 startedOnMain = true
                 lock.unlock()
-            case .cancelledBeforeAttach, .finished:
+            case .cancelledBeforeAttach, .finished, .finalizing:
                 lock.unlock()
                 return
             }
@@ -802,9 +1132,7 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
 
             metadataQuery = mdQuery
             startTime = CFAbsoluteTimeGetCurrent()
-            lastInspectedIndex = 0
-            acceptedNonNoiseCount = 0
-            seenProgressPaths.removeAll(keepingCapacity: true)
+            lastProgressCheckTime = 0
 
             let earlyAcceptedThreshold = max(limit * 4, 100)
             let progressObs = NotificationCenter.default.addObserver(
@@ -843,13 +1171,13 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
             switch state {
             case .pending, .attached:
                 stillActive = true
-            case .cancelledBeforeAttach, .finished:
+            case .cancelledBeforeAttach, .finished, .finalizing:
                 stillActive = false
             }
             lock.unlock()
 
             guard stillActive else {
-                teardownOnMainActor()
+                _ = detachAndStopOnMainActor()
                 return
             }
 
@@ -863,35 +1191,54 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
             earlyAcceptedThreshold: Int,
             now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
         ) {
-            guard let activeQuery = metadataQuery else { return }
+            guard !isCancelledOrFinished(), let activeQuery = metadataQuery else { return }
+            let elapsed = now - startTime
+            guard elapsed >= NSMetadataSpotlightBackend.earlyCompletionMinElapsedSeconds else {
+                return
+            }
+            if lastProgressCheckTime > 0
+                && (now - lastProgressCheckTime) < NSMetadataSpotlightBackend.progressThrottleSeconds
+            {
+                return
+            }
+            lastProgressCheckTime = now
+
             activeQuery.disableUpdates()
             let count = activeQuery.resultCount
-            if count < lastInspectedIndex {
-                lastInspectedIndex = count
-            }
             let upperBound = min(count, NSMetadataSpotlightBackend.maxRawScanLimit)
             let pathKey = kMDItemPath as String
+            var seenPaths: Set<String> = []
+            var acceptedCount = 0
+            var wasCancelled = false
 
-            if lastInspectedIndex < upperBound {
-                for index in lastInspectedIndex..<upperBound {
-                    guard let mdItem = activeQuery.result(at: index) as? NSMetadataItem,
-                          let path = mdItem.value(forAttribute: pathKey) as? String,
-                          !path.isEmpty,
-                          !NSMetadataSpotlightBackend.isNoisePath(path, homeDirectory: homeDirectory)
-                    else {
-                        continue
-                    }
-                    if seenProgressPaths.insert(path).inserted {
-                        acceptedNonNoiseCount += 1
+            // Re-evaluate a fresh filtered, deduplicated snapshot of live indices because
+            // NSMetadataQuery permits removals and re-ordered insertions during gathering.
+            for index in 0..<upperBound {
+                if isCancelledOrFinished() {
+                    wasCancelled = true
+                    break
+                }
+                guard let mdItem = activeQuery.result(at: index) as? NSMetadataItem,
+                      let path = mdItem.value(forAttribute: pathKey) as? String,
+                      !path.isEmpty,
+                      !NSMetadataSpotlightBackend.isNoisePath(path, homeDirectory: homeDirectory)
+                else {
+                    continue
+                }
+                if seenPaths.insert(path).inserted {
+                    acceptedCount += 1
+                    if acceptedCount >= earlyAcceptedThreshold {
+                        break
                     }
                 }
-                lastInspectedIndex = upperBound
             }
 
-            let elapsed = now - startTime
-            if acceptedNonNoiseCount >= earlyAcceptedThreshold
-                && elapsed >= NSMetadataSpotlightBackend.earlyCompletionMinElapsedSeconds
-            {
+            if wasCancelled || isCancelledOrFinished() {
+                _ = detachAndStopOnMainActor()
+                return
+            }
+
+            if acceptedCount >= earlyAcceptedThreshold {
                 completeOnMainActor(status: .complete, collectResults: true)
             } else {
                 activeQuery.enableUpdates()
@@ -905,7 +1252,7 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
             case .pending:
                 state = .cancelledBeforeAttach
                 cont = nil
-            case let .attached(existing):
+            case let .attached(existing), let .finalizing(existing):
                 state = .finished
                 cont = existing
             case .cancelledBeforeAttach, .finished:
@@ -916,7 +1263,7 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
 
             if needsMainCleanup {
                 Task { @MainActor in
-                    self.teardownOnMainActor()
+                    _ = self.detachAndStopOnMainActor()
                 }
             }
 
@@ -926,51 +1273,85 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
         @MainActor
         func completeOnMainActor(status: SpotlightBackendStatus, collectResults: Bool) {
             lock.lock()
-            let isAttached: Bool
-            if case .attached = state {
-                isAttached = true
-            } else {
-                isAttached = false
+            guard case let .attached(cont) = state else {
+                lock.unlock()
+                _ = detachAndStopOnMainActor()
+                return
             }
+            state = .finalizing(cont)
             lock.unlock()
 
-            guard isAttached else {
-                teardownOnMainActor()
+            // Detach observers and stop gathering BEFORE reading resultCount/mapping so pending
+            // results flushed by stop() are included while activeQuery remains strongly retained.
+            let activeQuery = detachAndStopOnMainActor()
+
+            guard collectResults, let activeQuery else {
+                finish(with: SpotlightSearchResponse(matches: [], status: status))
                 return
             }
 
-            let results: [SearchMatch]
-            if collectResults, let mdQuery = metadataQuery {
-                mdQuery.disableUpdates()
-                results = NSMetadataSpotlightBackend.mapMetadataItems(
-                    from: mdQuery,
+            activeQuery.disableUpdates()
+            let extracted = NSMetadataSpotlightBackend.extractCandidates(
+                from: activeQuery,
+                limit: limit,
+                isFromFilenameQuery: isFromFilenameQuery,
+                homeDirectory: homeDirectory,
+                isCancelled: { self.isCancelledOrFinished() }
+            )
+
+            // Release the NSMetadataQuery reference before off-main-actor ranking.
+            guard !extracted.cancelled, !isCancelledOrFinished() else {
+                return
+            }
+
+            let resolvedStatus: SpotlightBackendStatus
+            if status == .complete && extracted.hitRawLimit {
+                resolvedStatus = .partialLimit
+            } else {
+                resolvedStatus = status
+            }
+
+            if extracted.candidates.isEmpty {
+                finish(with: SpotlightSearchResponse(matches: [], status: resolvedStatus))
+                return
+            }
+
+            let candidates = extracted.candidates
+            let query = self.query
+            let limit = self.limit
+            let homeDirectory = self.homeDirectory
+
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self, !self.isCancelledOrFinished() else { return }
+                let ranked = NSMetadataSpotlightBackend.rankSpotlightCandidates(
+                    candidates,
                     query: query,
                     limit: limit,
                     homeDirectory: homeDirectory
                 )
-            } else {
-                results = []
+                guard !self.isCancelledOrFinished() else { return }
+                self.finish(with: SpotlightSearchResponse(matches: ranked, status: resolvedStatus))
             }
+        }
 
-            teardownOnMainActor()
-
+        private func finish(with response: SpotlightSearchResponse) {
             lock.lock()
-            guard case let .attached(cont) = state else {
+            guard case let .finalizing(cont) = state else {
                 lock.unlock()
                 return
             }
             state = .finished
             lock.unlock()
-
-            cont.resume(returning: SpotlightSearchResponse(matches: results, status: status))
+            cont.resume(returning: response)
         }
 
         @MainActor
-        private func teardownOnMainActor() {
+        @discardableResult
+        private func detachAndStopOnMainActor() -> NSMetadataQuery? {
             lock.lock()
             if cleanedUpOnMain {
                 lock.unlock()
-                return
+                return nil
             }
             cleanedUpOnMain = true
             lock.unlock()
@@ -988,10 +1369,10 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
                 finishObserver = nil
             }
 
-            if let mdQuery = metadataQuery {
-                mdQuery.stop()
-                metadataQuery = nil
-            }
+            let activeQuery = metadataQuery
+            metadataQuery = nil
+            activeQuery?.stop()
+            return activeQuery
         }
     }
 }
@@ -1230,10 +1611,24 @@ public final class SpotlightSearchSource: SearchSource, @unchecked Sendable {
     }
 
     public func searchWithStatus(query: ParsedQuery, limit: Int) async -> SpotlightSearchResponse {
+        await searchStreaming(query: query, limit: limit, onPartial: { _ in })
+    }
+
+    public func searchStreaming(
+        query: ParsedQuery,
+        limit: Int,
+        onPartial: @Sendable (SpotlightSearchResponse) -> Void
+    ) async -> SpotlightSearchResponse {
+        guard !Task.isCancelled else {
+            return SpotlightSearchResponse(matches: [], status: .cancelled)
+        }
+        if query.kindFilter == .systemSetting {
+            return SpotlightSearchResponse(matches: [], status: .skipped)
+        }
         guard limit > 0, !query.trimmed.isEmpty else {
             return SpotlightSearchResponse(matches: [], status: .complete)
         }
-        return await backend.searchWithStatus(query: query, limit: limit)
+        return await backend.searchStreaming(query: query, limit: limit, onPartial: onPartial)
     }
 }
 
