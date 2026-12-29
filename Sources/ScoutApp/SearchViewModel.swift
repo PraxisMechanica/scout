@@ -52,6 +52,8 @@ final class SearchViewModel: ObservableObject {
     @Published var activeTab: SearchTab = .scout
     @Published private(set) var availableTabs: [SearchTab] = [.scout, .spotlight]
     @Published private(set) var isSearchingSpotlight: Bool = false
+    @Published private(set) var spotlightBackendStatus: SpotlightBackendStatus = .complete
+    @Published private(set) var spotlightMetadataHitCount: Int = 0
     @Published private(set) var hotkeyState: HotkeyCoordinatorState
     @Published var inaccessibleRoots: [String] = []
     @Published var dismissedSpotlightBanner: Bool = false
@@ -254,6 +256,8 @@ final class SearchViewModel: ObservableObject {
             searchTask = nil
             activeTab = .scout
             isSearchingSpotlight = false
+            spotlightBackendStatus = .complete
+            spotlightMetadataHitCount = 0
             selectedIndex = 0
             matches = []
             resultsQuery = ""
@@ -277,6 +281,8 @@ final class SearchViewModel: ObservableObject {
         activeTab = tab
         selectedIndex = 0
         isSearchingSpotlight = false
+        spotlightBackendStatus = .complete
+        spotlightMetadataHitCount = 0
         matches = []
         resultsQuery = ""
         onSelectionChanged?(nil)
@@ -507,6 +513,8 @@ final class SearchViewModel: ObservableObject {
         switch activeTab {
         case .external:
             isSearchingSpotlight = false
+            spotlightBackendStatus = .complete
+            spotlightMetadataHitCount = 0
             matches = []
             resultsQuery = ""
             selectedIndex = 0
@@ -517,6 +525,8 @@ final class SearchViewModel: ObservableObject {
             let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
                 isSearchingSpotlight = false
+                spotlightBackendStatus = .complete
+                spotlightMetadataHitCount = 0
                 matches = []
                 resultsQuery = ""
                 selectedIndex = 0
@@ -527,6 +537,8 @@ final class SearchViewModel: ObservableObject {
             }
 
             isSearchingSpotlight = true
+            spotlightBackendStatus = .complete
+            spotlightMetadataHitCount = 0
             matches = []
             resultsQuery = ""
             selectedIndex = 0
@@ -548,17 +560,21 @@ final class SearchViewModel: ObservableObject {
                 let clock = ContinuousClock()
                 let start = clock.now
                 let parsed = ParsedQuery(rawQuery)
+                let resolvedSpotlight: SpotlightSearchResponse
                 let results: [SearchMatch]
                 if let systemSettingsSource {
-                    async let spotlightHits = spotlightSource.search(query: parsed, limit: 25)
+                    async let spotlightResponse = spotlightSource.searchWithStatus(query: parsed, limit: 25)
                     async let settingsHits = systemSettingsSource.search(query: parsed, limit: 25)
-                    let nonEmpty = [await settingsHits, await spotlightHits].filter { !$0.isEmpty }
+                    resolvedSpotlight = await spotlightResponse
+                    let resolvedSettings = await settingsHits
+                    let nonEmpty = [resolvedSettings, resolvedSpotlight.matches].filter { !$0.isEmpty }
                     results = nonEmpty.count == 1
                         ? HybridRanker.deduplicatePreservingOrder(nonEmpty[0], limit: 25, kindFilter: parsed.kindFilter)
                         : HybridRanker.merge(sourceMatches: nonEmpty, limit: 25, kindFilter: parsed.kindFilter)
                 } else {
+                    resolvedSpotlight = await spotlightSource.searchWithStatus(query: parsed, limit: 25)
                     results = HybridRanker.deduplicatePreservingOrder(
-                        await spotlightSource.search(query: parsed, limit: 25),
+                        resolvedSpotlight.matches,
                         limit: 25,
                         kindFilter: parsed.kindFilter
                     )
@@ -576,6 +592,8 @@ final class SearchViewModel: ObservableObject {
 
                 self.matches = results
                 self.resultsQuery = rawQuery
+                self.spotlightBackendStatus = resolvedSpotlight.status
+                self.spotlightMetadataHitCount = resolvedSpotlight.matches.count
                 self.selectedIndex = 0
                 self.elapsedMilliseconds = elapsedMs
                 self.isSearchingSpotlight = false

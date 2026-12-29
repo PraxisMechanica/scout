@@ -320,6 +320,14 @@ struct SearchHUDView: View {
                 Text("Type to search macOS Spotlight index (files, contents, Mail)")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
+            } else if viewModel.spotlightBackendStatus == .unavailable {
+                Text("Spotlight metadata unavailable — press ⌘⇧F to search in Finder")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            } else if viewModel.spotlightBackendStatus == .timedOut {
+                Text("Spotlight timed out — press ⌘⇧F to search in Finder")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
             } else {
                 Text("No Spotlight matches — press ⌘⇧F to search in Finder")
                     .font(.system(size: 13))
@@ -439,6 +447,18 @@ struct SearchHUDView: View {
                 let formattedMs = String(format: "%.1f ms", viewModel.elapsedMilliseconds)
                 let count = viewModel.matches.count
                 let hitLabel = count == 1 ? "1 hit" : "\(count) hits"
+                if viewModel.spotlightBackendStatus == .unavailable {
+                    if viewModel.spotlightMetadataHitCount == 0 && count > 0 {
+                        return "\(hitLabel) · \(formattedMs) · settings · Spotlight unavailable"
+                    }
+                    return "\(formattedMs) · Spotlight metadata unavailable"
+                }
+                if viewModel.spotlightBackendStatus == .timedOut && viewModel.spotlightMetadataHitCount == 0 {
+                    if count > 0 {
+                        return "\(hitLabel) · \(formattedMs) · settings · Spotlight timed out"
+                    }
+                    return "\(formattedMs) · Spotlight timed out"
+                }
                 let isSettingsOnly = !viewModel.matches.isEmpty
                     && viewModel.matches.allSatisfy { $0.matchSource == .systemSetting }
                 let sourceLabel = isSettingsOnly ? "settings" : "mds"
