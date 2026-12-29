@@ -2050,15 +2050,11 @@ public enum SpotlightTabCoordinator {
             guard !cancellation.isCancelled, !Task.isCancelled, !spotlightCancelled, !hasEmittedFinal else {
                 return
             }
-            let merged = HybridRanker.merge(
-                sourceMatches: [latestSettings, latestSpotlight.matches],
-                limit: limit,
-                kindFilter: query.kindFilter
-            )
+            let nonEmpty = [latestSettings, latestSpotlight.matches].filter { !$0.isEmpty }
+            let merged = nonEmpty.count == 1
+                ? HybridRanker.deduplicatePreservingOrder(nonEmpty[0], limit: limit, kindFilter: query.kindFilter)
+                : HybridRanker.merge(sourceMatches: nonEmpty, limit: limit, kindFilter: query.kindFilter)
             if !isFinal && merged.isEmpty {
-                return
-            }
-            guard !cancellation.isCancelled, !Task.isCancelled, !spotlightCancelled, !hasEmittedFinal else {
                 return
             }
             if isFinal {
