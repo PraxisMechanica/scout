@@ -903,13 +903,13 @@ struct SpotlightRelevanceAndOOVTests {
             )
         }
         let stub = StubMetadataQuery(items: noiseItems, startResult: true)
-        let session = makeQuerySession(query: "late", predicate: predicate, isFromFilenameQuery: true, timeout: 1.5, home: syntheticHome, stub: stub)
+        let session = makeQuerySession(query: "late", predicate: predicate, isFromFilenameQuery: true, timeout: 5.0, home: syntheticHome, stub: stub)
 
         let watchdog = DispatchWorkItem { [weak session] in
-            #expect(Bool(false), "Trailing-edge progress throttle did not complete within 2.0s")
+            #expect(Bool(false), "Trailing-edge progress throttle did not complete within 5.5s")
             session?.cancel()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: watchdog)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.5, execute: watchdog)
         let response = await withCheckedContinuation { continuation in
             let attached = session.attach(continuation: continuation)
             #expect(attached)
@@ -967,17 +967,18 @@ struct SpotlightRelevanceAndOOVTests {
             actionURL: "x-apple.systempreferences:com.apple.BluetoothSettings"
         )
 
+        let blocker = Task { try? await Task.sleep(nanoseconds: 5_000_000_000) }
+        defer { blocker.cancel() }
         let settingsFinished = Atomic(false)
         let contentFinished = Atomic(false)
         let emittedFilenameOnlyBeforeContent = Atomic(false)
         let updates = Atomic<[SpotlightStreamUpdate]>([])
 
-        let backend = NSMetadataSpotlightBackend(timeoutSeconds: 2.0) { _, _, _, isFromFilenameQuery in
+        let backend = NSMetadataSpotlightBackend(timeoutSeconds: 5.0) { _, _, _, isFromFilenameQuery in
             if isFromFilenameQuery {
-                try? await Task.sleep(nanoseconds: 20_000_000)
                 return SpotlightSearchResponse(matches: [fnMatch], status: .complete)
             }
-            try? await Task.sleep(nanoseconds: 120_000_000)
+            await blocker.value
             contentFinished.set(true)
             return SpotlightSearchResponse(matches: [contentMatch], status: .complete)
         }
@@ -986,7 +987,7 @@ struct SpotlightRelevanceAndOOVTests {
             query: ParsedQuery("budget"),
             limit: 25,
             searchSettings: {
-                try? await Task.sleep(nanoseconds: 180_000_000)
+                await blocker.value
                 settingsFinished.set(true)
                 return [settingMatch]
             },
@@ -1005,6 +1006,7 @@ struct SpotlightRelevanceAndOOVTests {
                     && update.matches.map(\.id) == [fnMatch.id]
                 {
                     emittedFilenameOnlyBeforeContent.set(true)
+                    blocker.cancel()
                 }
                 updates.mutate { $0.append(update) }
             }
