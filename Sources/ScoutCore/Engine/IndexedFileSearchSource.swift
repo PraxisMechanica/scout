@@ -77,6 +77,26 @@ public final class IndexedFileSearchSource: SearchSource, @unchecked Sendable {
         var merged: [String: (item: IndexedItem, lexical: FuzzyMatcher.MatchResult?, semantic: Float?)] = [:]
         merged.reserveCapacity(lexicalCandidates.count)
 
+        let hybridEmbedder = embedder as? HybridWordEmbedder
+        let isHybridWordEmbedder = embedder.dimension == HybridWordEmbedder.totalDim
+            && (hybridEmbedder != nil || embedder.modelID.hasPrefix("hybrid-nlword-"))
+
+        let tokenProfiles = isHybridWordEmbedder
+            ? HybridWordEmbedder.profileQueryTokens(query.trimmed, using: hybridEmbedder)
+            : []
+
+        let requiredOOVTerms: [TrigramIndex.StemMatchTerm] = isHybridWordEmbedder
+            ? tokenProfiles.compactMap { profile in
+                (!profile.isInVocabulary || profile.hasDigits || profile.hasSeparators)
+                    ? TrigramIndex.StemMatchTerm(
+                        rawTerm: profile.term,
+                        hasDigits: profile.hasDigits,
+                        hasSeparators: profile.hasSeparators
+                    )
+                    : nil
+            }
+            : []
+
         let prepared = FuzzyMatcher.prepare(query)
         for candidate in lexicalCandidates {
             guard let match = FuzzyMatcher.score(prepared: prepared, item: candidate.item) else {
@@ -95,48 +115,88 @@ public final class IndexedFileSearchSource: SearchSource, @unchecked Sendable {
         if enableVectorSearch && vectorIndex.count > 0,
            let queryVector = embedder.embed(text: query.trimmed)
         {
-            let isHybridWordEmbedder = embedder.dimension == HybridWordEmbedder.totalDim
-                && (embedder is HybridWordEmbedder || embedder.modelID.hasPrefix("hybrid-nlword-"))
-            let queryHasSemanticBlock = isHybridWordEmbedder
-                ? HybridWordEmbedder.hasSemanticSignal(in: queryVector)
-                : true
-            let oovSemanticThreshold = max(weights.semanticThreshold, 0.62)
+            let topK = max(limit * 6, 80)
+            let minSimilarity = min(weights.semanticThreshold, 0.25)
+            let queryHasSemanticBlock = !isHybridWordEmbedder || HybridWordEmbedder.hasSemanticSignal(in: queryVector)
+            let hasOOVTokens = !requiredOOVTerms.isEmpty
             let effectiveSemanticThreshold = queryHasSemanticBlock
                 ? weights.semanticThreshold
-                : oovSemanticThreshold
+                : max(weights.semanticThreshold, 0.36)
+            var hitScoresByID: [Int64: Float] = [:]
 
-            let minSimilarity = min(weights.semanticThreshold, 0.25)
-            let hits = vectorIndex.search(
-                queryVector: queryVector,
-                topK: max(limit * 6, 80),
-                minSimilarity: minSimilarity
-            )
+            if isHybridWordEmbedder {
+                let requireAlphabeticStem = !hasOOVTokens || tokenProfiles.contains {
+                    $0.isInVocabulary || (!$0.hasDigits && !$0.hasSeparators && PathTokenizer.hasAlphabeticWordToken($0.term))
+                }
+                let runNgramSlice = hasOOVTokens && vectorIndex.dimension == HybridWordEmbedder.totalDim
+                let ngramMinSimilarity = max(weights.semanticThreshold, 0.36)
 
-            let resolvedItems = trigramIndex.items(forIDs: hits.map(\.itemID))
-            for hit in hits {
-                guard let item = resolvedItems[hit.itemID] else { continue }
-                if let kindFilter = query.kindFilter, item.kind != kindFilter { continue }
-
-                if var existing = merged[item.path] {
-                    if let prevSemantic = existing.semantic {
-                        existing.semantic = max(prevSemantic, hit.similarity)
-                    } else {
-                        existing.semantic = hit.similarity
+                // Fast exact path for selective OOV/mixed queries: gather eligible IDs in one
+                // contiguous stem-profile pass and score only those rows.
+                let fullHits: [VectorHit]
+                let ngramHits: [VectorHit]
+                if hasOOVTokens,
+                   let eligibleIDs = trigramIndex.eligibleItemIDs(
+                       requiredOOVTerms: requiredOOVTerms,
+                       requireAlphabeticStem: requireAlphabeticStem,
+                       kindFilter: query.kindFilter,
+                       limit: 256
+                   )
+                {
+                    fullHits = eligibleIDs.isEmpty ? [] : vectorIndex.search(
+                        queryVector: queryVector, itemIDs: eligibleIDs, topK: topK, minSimilarity: minSimilarity
+                    )
+                    ngramHits = (eligibleIDs.isEmpty || !runNgramSlice) ? [] : vectorIndex.searchNgramSlice(
+                        queryVector: queryVector, offset: HybridWordEmbedder.ngramOffset,
+                        length: HybridWordEmbedder.ngramDim, itemIDs: eligibleIDs,
+                        topK: topK, minSimilarity: ngramMinSimilarity
+                    )
+                } else {
+                    (fullHits, ngramHits) = trigramIndex.withStemEligibility(
+                        requiredOOVTerms: requiredOOVTerms,
+                        requireAlphabeticStem: requireAlphabeticStem,
+                        kindFilter: query.kindFilter
+                    ) { isEligible in
+                        let full = vectorIndex.search(queryVector: queryVector, topK: topK, minSimilarity: minSimilarity, where: isEligible)
+                        let ngram = runNgramSlice
+                            ? vectorIndex.searchNgramSlice(
+                                queryVector: queryVector, offset: HybridWordEmbedder.ngramOffset,
+                                length: HybridWordEmbedder.ngramDim, topK: topK,
+                                minSimilarity: ngramMinSimilarity, where: isEligible
+                            )
+                            : []
+                        return (full, ngram)
                     }
-                    merged[item.path] = existing
-                } else if hit.similarity >= effectiveSemanticThreshold {
-                    if isHybridWordEmbedder {
-                        if queryHasSemanticBlock {
-                            guard Self.hasAlphabeticWordToken(item.name, minLength: 3) else {
-                                continue
-                            }
-                        } else {
-                            guard Self.sharesCharacterNgram(query: query.lowercase, name: item.lowercaseName) else {
-                                continue
-                            }
+                }
+                for hit in fullHits + ngramHits {
+                    hitScoresByID[hit.itemID] = max(hitScoresByID[hit.itemID] ?? hit.similarity, hit.similarity)
+                }
+            } else {
+                // Non-hybrid / custom embedder path: do not assume 368-dim hybrid layout.
+                let hits = trigramIndex.withStemEligibility(
+                    requiredOOVTerms: [], requireAlphabeticStem: false, kindFilter: query.kindFilter
+                ) { isEligible in
+                    vectorIndex.search(queryVector: queryVector, topK: topK, minSimilarity: minSimilarity, where: isEligible)
+                }
+                for hit in hits {
+                    hitScoresByID[hit.itemID] = max(hitScoresByID[hit.itemID] ?? hit.similarity, hit.similarity)
+                }
+            }
+
+            if !hitScoresByID.isEmpty {
+                let resolvedItems = trigramIndex.items(forIDs: Array(hitScoresByID.keys))
+                for (itemID, similarity) in hitScoresByID {
+                    guard let item = resolvedItems[itemID] else { continue }
+                    if let kindFilter = query.kindFilter, item.kind != kindFilter { continue }
+                    if var existing = merged[item.path] {
+                        existing.semantic = existing.semantic.map { max($0, similarity) } ?? similarity
+                        merged[item.path] = existing
+                    } else if similarity >= effectiveSemanticThreshold {
+                        if !queryHasSemanticBlock && !hasOOVTokens {
+                            guard PathTokenizer.sharesCharacterNgram(query: query.lowercase, name: item.stem) else { continue }
                         }
+                        merged[item.path] = (item: item, lexical: nil, semantic: similarity)
                     }
-                    merged[item.path] = (item: item, lexical: nil, semantic: hit.similarity)
                 }
             }
         }
@@ -189,58 +249,5 @@ public final class IndexedFileSearchSource: SearchSource, @unchecked Sendable {
             limit: limit,
             weights: weights
         )
-    }
-
-    private static func hasAlphabeticWordToken(_ text: String, minLength: Int) -> Bool {
-        var run = 0
-        for scalar in text.unicodeScalars {
-            if scalar.properties.isAlphabetic {
-                run += 1
-                if run >= minLength {
-                    return true
-                }
-            } else {
-                run = 0
-            }
-        }
-        return false
-    }
-
-    private static func sharesCharacterNgram(query: String, name: String) -> Bool {
-        let terms = query.split(whereSeparator: \.isWhitespace)
-        guard !terms.isEmpty else { return false }
-
-        let nameBytes = Array(name.utf8)
-        guard nameBytes.count >= 2 else { return false }
-
-        let nameTrigrams = nameBytes.count >= 3 ? Set(PathTokenizer.trigrams(for: name)) : []
-
-        @inline(__always)
-        func foldASCII(_ byte: UInt8) -> UInt8 {
-            (byte >= 0x41 && byte <= 0x5A) ? (byte | 0x20) : byte
-        }
-
-        for rawTerm in terms {
-            let term = String(rawTerm)
-            let termBytes = Array(term.utf8)
-            if termBytes.count >= 3 {
-                guard !nameTrigrams.isEmpty else { continue }
-                for gram in PathTokenizer.trigrams(for: term) {
-                    if nameTrigrams.contains(gram) {
-                        return true
-                    }
-                }
-            } else if termBytes.count == 2 {
-                let g0 = foldASCII(termBytes[0])
-                let g1 = foldASCII(termBytes[1])
-                for i in 0...(nameBytes.count - 2) {
-                    if foldASCII(nameBytes[i]) == g0 && foldASCII(nameBytes[i + 1]) == g1 {
-                        return true
-                    }
-                }
-            }
-        }
-
-        return false
     }
 }

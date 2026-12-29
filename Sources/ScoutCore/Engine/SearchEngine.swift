@@ -126,22 +126,21 @@ public final class SearchEngine: @unchecked Sendable {
     public func start() async {
         let generation = beginNewGeneration(cancelRescan: true)
         var cachedItems: [IndexedItem] = []
+        var invalidVectorIDs: Set<Int64> = []
 
         do {
             let existingItems = try database.loadAllItems()
             guard isCurrent(generation) else { return }
 
-            let existingVectors = try database.loadVectors(
-                modelID: embedder.modelID,
-                dimension: embedder.dimension
-            )
+            let validIDs = Set(existingItems.map(\.id))
+            let loaded = try loadValidVectors(for: validIDs)
             guard isCurrent(generation) else { return }
 
             let idMap = Self.buildPathToIDMap(from: existingItems)
-            let validIDs = Set(existingItems.map(\.id))
+            invalidVectorIDs = loaded.invalidIDs
 
             trigramIndex.rebuild(items: existingItems)
-            vectorIndex.rebuild(entries: existingVectors.filter { validIDs.contains($0.itemID) })
+            vectorIndex.rebuild(entries: loaded.entries)
             lock.withLock {
                 pathToItemID = idMap
                 lastInaccessibleRoots = []
@@ -163,7 +162,7 @@ public final class SearchEngine: @unchecked Sendable {
             guard isCurrent(generation), !Task.isCancelled else { return }
             if startWatcher(sinceEventID: savedEventID, generation: generation) {
                 if config.enableVectorSearch {
-                    launchBackgroundEmbedding(generation: generation)
+                    launchBackgroundEmbedding(generation: generation, seedMissingIDs: invalidVectorIDs)
                 }
                 emitStatus(
                     .watching(
@@ -276,11 +275,16 @@ public final class SearchEngine: @unchecked Sendable {
 
         if embedSynchronously {
             var vectorEntries: [(itemID: Int64, vector: [Float])] = []
+            var invalidEmbedCount = 0
             vectorEntries.reserveCapacity(saved.count)
             for item in saved {
                 let extracted = documentExtractor.extract(from: item)
-                if let vector = embedder.embed(weightedTerms: extracted.weightedTerms) {
-                    vectorEntries.append((itemID: item.id, vector: vector))
+                if let rawVector = embedder.embed(weightedTerms: extracted.weightedTerms),
+                   let validVector = Self.validatedNormalizedVector(rawVector, expectedDimension: embedder.dimension)
+                {
+                    vectorEntries.append((itemID: item.id, vector: validVector))
+                } else {
+                    invalidEmbedCount += 1
                 }
             }
             if !vectorEntries.isEmpty {
@@ -289,17 +293,19 @@ public final class SearchEngine: @unchecked Sendable {
                     ? vectorEntries
                     : vectorEntries.filter { persistedIDs.contains($0.itemID) }
                 vectorIndex.rebuild(entries: persistedEntries)
+                if invalidEmbedCount == 0 && persistedIDs.count == vectorEntries.count {
+                    try? database.setMeta(Self.metaEmbedderIDKey, value: embedder.modelID)
+                }
             } else {
                 vectorIndex.rebuild(entries: [])
+                if saved.isEmpty {
+                    try? database.setMeta(Self.metaEmbedderIDKey, value: embedder.modelID)
+                }
             }
-            try? database.setMeta(Self.metaEmbedderIDKey, value: embedder.modelID)
         } else {
             let validIDs = Set(saved.map(\.id))
-            let cachedVectors = (try? database.loadVectors(
-                modelID: embedder.modelID,
-                dimension: embedder.dimension
-            )) ?? []
-            vectorIndex.rebuild(entries: cachedVectors.filter { validIDs.contains($0.itemID) })
+            let loaded = (try? loadValidVectors(for: validIDs))?.entries ?? []
+            vectorIndex.rebuild(entries: loaded)
         }
 
         emitStatus(.idle(totalItems: trigramIndex.count, vectorItems: vectorIndex.count))
@@ -366,7 +372,7 @@ public final class SearchEngine: @unchecked Sendable {
         guard isCurrent(generation), !Task.isCancelled else { return }
 
         // Serialize the full-sync DB + index swap on `eventQueue` against incremental FSEvents batches.
-        let syncOutcome: Result<Void, Error>? = await withCheckedContinuation { continuation in
+        let syncOutcome: Result<Set<Int64>, Error>? = await withCheckedContinuation { continuation in
             eventQueue.async { [weak self] in
                 guard let self, self.isCurrent(generation) else {
                     continuation.resume(returning: nil)
@@ -380,12 +386,10 @@ public final class SearchEngine: @unchecked Sendable {
                         return
                     }
 
-                    // Load vectors before rebuilding `trigramIndex` so any DB error leaves
-                    // in-memory indexes consistent rather than half-swapped.
-                    let liveVectors = try self.database.loadVectors(
-                        modelID: self.embedder.modelID,
-                        dimension: self.embedder.dimension
-                    )
+                    // Load and validate vectors before rebuilding `trigramIndex` so any DB error
+                    // leaves in-memory indexes consistent and invalid cached rows get re-embedded.
+                    let validIDs = Set(syncedItems.map(\.id))
+                    let loaded = try self.loadValidVectors(for: validIDs)
                     guard self.isCurrent(generation) else {
                         continuation.resume(returning: nil)
                         return
@@ -393,27 +397,29 @@ public final class SearchEngine: @unchecked Sendable {
 
                     try self.database.setMeta(Self.metaFSEventIDKey, value: String(preCrawlEventID))
                     try self.database.setMeta(Self.metaConfigFingerprintKey, value: self.configFingerprint)
-                    try self.database.setMeta(Self.metaEmbedderIDKey, value: self.embedder.modelID)
+                    if loaded.invalidIDs.isEmpty {
+                        try self.database.setMeta(Self.metaEmbedderIDKey, value: self.embedder.modelID)
+                    }
 
                     let idMap = Self.buildPathToIDMap(from: syncedItems)
-                    let validIDs = Set(syncedItems.map(\.id))
 
                     self.trigramIndex.rebuild(items: syncedItems)
-                    self.vectorIndex.rebuild(entries: liveVectors.filter { validIDs.contains($0.itemID) })
+                    self.vectorIndex.rebuild(entries: loaded.entries)
                     self.lock.withLock {
                         self.pathToItemID = idMap
                         self.lastInaccessibleRoots = crawlResult.inaccessibleRoots
                     }
-                    continuation.resume(returning: .success(()))
+                    continuation.resume(returning: .success(loaded.invalidIDs))
                 } catch {
                     continuation.resume(returning: .failure(error))
                 }
             }
         }
 
+        let invalidVectorIDs: Set<Int64>
         switch syncOutcome {
-        case .success:
-            break
+        case let .success(invalid):
+            invalidVectorIDs = invalid
         case let .failure(error):
             guard isCurrent(generation) else { return }
             emitStatus(.failed("Failed to sync index: \(error.localizedDescription)"))
@@ -427,7 +433,7 @@ public final class SearchEngine: @unchecked Sendable {
         let watcherStarted = startWatcher(sinceEventID: preCrawlEventID, generation: generation)
 
         if config.enableVectorSearch {
-            launchBackgroundEmbedding(generation: generation)
+            launchBackgroundEmbedding(generation: generation, seedMissingIDs: invalidVectorIDs)
         }
 
         if watcherStarted {
@@ -728,8 +734,10 @@ public final class SearchEngine: @unchecked Sendable {
         vectorEntries.reserveCapacity(saved.count)
         for item in saved {
             let extracted = documentExtractor.extract(from: item)
-            if let vector = embedder.embed(weightedTerms: extracted.weightedTerms) {
-                vectorEntries.append((itemID: item.id, vector: vector))
+            if let rawVector = embedder.embed(weightedTerms: extracted.weightedTerms),
+               let validVector = Self.validatedNormalizedVector(rawVector, expectedDimension: embedder.dimension)
+            {
+                vectorEntries.append((itemID: item.id, vector: validVector))
             } else {
                 staleIDs.append(item.id)
             }
@@ -764,20 +772,39 @@ public final class SearchEngine: @unchecked Sendable {
 
     // MARK: - Background Embedding
 
-    private func launchBackgroundEmbedding(generation: UInt64) {
-        let task = Task.detached(priority: .background) { [weak self] in
+    private func loadValidVectors(
+        for validIDs: Set<Int64>
+    ) throws -> (entries: [(itemID: Int64, vector: [Float])], invalidIDs: Set<Int64>) {
+        let loaded = try database.loadVectors(modelID: embedder.modelID, dimension: embedder.dimension)
+        var entries: [(itemID: Int64, vector: [Float])] = []
+        entries.reserveCapacity(loaded.count)
+        var validLoadedIDs = Set<Int64>()
+        validLoadedIDs.reserveCapacity(loaded.count)
+        for entry in loaded where validIDs.contains(entry.itemID) {
+            if let norm = Self.validatedNormalizedVector(entry.vector, expectedDimension: embedder.dimension) {
+                entries.append((itemID: entry.itemID, vector: norm))
+                validLoadedIDs.insert(entry.itemID)
+            }
+        }
+        return (entries, validIDs.subtracting(validLoadedIDs))
+    }
+
+    private func launchBackgroundEmbedding(generation: UInt64, seedMissingIDs: Set<Int64> = []) {
+        let task = Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
             guard !Task.isCancelled, self.isCurrent(generation) else { return }
 
-            let missingIDs = (try? self.database.itemIDsMissingVectors(
+            let dbMissing = (try? self.database.itemIDsMissingVectors(
                 modelID: self.embedder.modelID
             )) ?? []
+            let missingIDs = Array(seedMissingIDs.union(dbMissing)).sorted()
             guard !missingIDs.isEmpty else { return }
 
             self.vectorIndex.reserveCapacity(minimumRows: self.trigramIndex.count)
 
             let total = missingIDs.count
             var completed = 0
+            var hadInvalidVector = false
             self.emitStatus(.embedding(completed: 0, total: total))
 
             var index = 0
@@ -791,10 +818,20 @@ public final class SearchEngine: @unchecked Sendable {
                 batchVectors.reserveCapacity(batchIDs.count)
 
                 for itemID in batchIDs {
-                    guard let item = resolvedItems[itemID] else { continue }
+                    guard let item = resolvedItems[itemID] else {
+                        hadInvalidVector = true
+                        continue
+                    }
                     let extracted = self.documentExtractor.extract(from: item)
-                    if let vector = self.embedder.embed(weightedTerms: extracted.weightedTerms) {
-                        batchVectors.append((itemID: itemID, vector: vector))
+                    if let rawVector = self.embedder.embed(weightedTerms: extracted.weightedTerms),
+                       let validVector = Self.validatedNormalizedVector(
+                           rawVector,
+                           expectedDimension: self.embedder.dimension
+                       )
+                    {
+                        batchVectors.append((itemID: itemID, vector: validVector))
+                    } else {
+                        hadInvalidVector = true
                     }
                 }
 
@@ -807,6 +844,9 @@ public final class SearchEngine: @unchecked Sendable {
                             modelID: self.embedder.modelID
                         )
                         guard !Task.isCancelled, self.isCurrent(generation) else { return }
+                        if persistedIDs.count != batchVectors.count {
+                            hadInvalidVector = true
+                        }
                         let persistedEntries = persistedIDs.count == batchVectors.count
                             ? batchVectors
                             : batchVectors.filter { persistedIDs.contains($0.itemID) }
@@ -814,7 +854,7 @@ public final class SearchEngine: @unchecked Sendable {
                             self.vectorIndex.upsertBatch(persistedEntries)
                         }
                     } catch {
-                        // Do not push unpersisted vectors into VectorIndex.
+                        hadInvalidVector = true
                     }
                 }
 
@@ -826,6 +866,12 @@ public final class SearchEngine: @unchecked Sendable {
             }
 
             guard !Task.isCancelled, self.isCurrent(generation) else { return }
+            if !hadInvalidVector,
+               let remaining = try? self.database.itemIDsMissingVectors(modelID: self.embedder.modelID),
+               remaining.isEmpty
+            {
+                try? self.database.setMeta(Self.metaEmbedderIDKey, value: self.embedder.modelID)
+            }
             let (isWatching, inaccessible) = self.lock.withLock {
                 (self.watcher != nil, self.lastInaccessibleRoots)
             }
@@ -1038,6 +1084,10 @@ public final class SearchEngine: @unchecked Sendable {
             String(config.maxIndexedItems),
             String(config.skipHiddenDirectories),
         ].joined(separator: "\u{1}")
+    }
+
+    static func validatedNormalizedVector(_ vector: [Float], expectedDimension: Int) -> [Float]? {
+        VectorIndex.normalizedVector(vector, expectedDimension: expectedDimension)
     }
 
     private static func buildPathToIDMap(from items: [IndexedItem]) -> [String: Int64] {

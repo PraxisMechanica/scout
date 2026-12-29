@@ -119,12 +119,298 @@ public final class TrigramIndex: @unchecked Sendable {
         }
     }
 
+    struct StemMatchTerm: Sendable {
+        let normalized: String
+        let components: [String]
+        let subTokens: [String]
+        let hasDigits: Bool
+        let hasSeparators: Bool
+        let isPureNumeric: Bool
+        let isASCII: Bool
+        let asciiBytes: [UInt8]
+        let chars: [Character]
+        let asciiLetterMask: UInt64
+        let isEastAsianShort: Bool
+        let requiresNonASCII: Bool
+        let maxTokenEditDistance: Int
+
+        init(rawTerm: String, hasDigits: Bool, hasSeparators: Bool) {
+            let normalized = PathTokenizer.normalizeForStemMatch(rawTerm)
+            self.normalized = normalized
+            self.components = PathTokenizer.splitStemComponents(normalized)
+            self.hasDigits = hasDigits
+            self.hasSeparators = hasSeparators
+            self.isPureNumeric = hasDigits
+                && !hasSeparators
+                && !normalized.isEmpty
+                && normalized.unicodeScalars.allSatisfy { $0.properties.numericType != nil }
+            self.subTokens = (hasDigits && !hasSeparators && !isPureNumeric)
+                ? PathTokenizer.tokenize(normalized)
+                : []
+
+            let ascii = normalized.utf8.allSatisfy { $0 < 0x80 }
+            self.isASCII = ascii
+            if ascii {
+                let bytes = Array(normalized.utf8)
+                self.asciiBytes = bytes
+                self.chars = []
+                self.asciiLetterMask = StemProfile.computeASCIIMask(bytes)
+                self.isEastAsianShort = false
+                self.requiresNonASCII = false
+                self.maxTokenEditDistance = bytes.count >= 8 ? 2 : 1
+            } else {
+                let chars = Array(normalized)
+                self.asciiBytes = []
+                self.chars = chars
+                self.asciiLetterMask = StemProfile.computeFoldedASCIIMask(normalized)
+                let hasEA = normalized.unicodeScalars.contains(where: PathTokenizer.isEastAsianWordScalar)
+                let hasNonLatin = hasEA || normalized.unicodeScalars.contains { $0.value >= 0x0370 }
+                self.isEastAsianShort = !hasDigits && !hasSeparators && chars.count <= 3 && hasEA
+                self.requiresNonASCII = !hasDigits && !hasSeparators && (isEastAsianShort || hasNonLatin)
+                self.maxTokenEditDistance = chars.count >= 8 ? 2 : 1
+            }
+        }
+    }
+
+    struct StemProfile: Sendable {
+        let normalizedStem: String
+        let stemBytes: [UInt8]
+        let components: [String]
+        let tokens: [String]
+        let tokenBytes: [[UInt8]]
+        let tokenASCIIMasks: [UInt64]
+        let tokenHasDigitOrNonASCII: [Bool]
+        let stemASCIIMask: UInt64
+        let hasEligibleAlphabeticStem: Bool
+        let isASCII: Bool
+
+        static let empty = StemProfile(
+            normalizedStem: "", stemBytes: [], components: [], tokens: [],
+            tokenBytes: [], tokenASCIIMasks: [], tokenHasDigitOrNonASCII: [],
+            stemASCIIMask: 0, hasEligibleAlphabeticStem: false, isASCII: true
+        )
+
+        static func make(for item: IndexedItem) -> StemProfile {
+            let stem = PathTokenizer.filenameStem(name: item.name, kind: item.kind, ext: item.ext)
+            let normalized = PathTokenizer.normalizeForStemMatch(stem)
+            let components = PathTokenizer.splitStemComponents(normalized)
+            let tokens = PathTokenizer.tokenize(stem)
+            let isASCII = normalized.utf8.allSatisfy { $0 < 0x80 }
+            let stemBytes = isASCII ? Array(normalized.utf8) : []
+            let stemMask = isASCII
+                ? Self.computeASCIIMask(stemBytes)
+                : Self.computeFoldedASCIIMask(normalized)
+
+            var tokenBytes: [[UInt8]] = []
+            var tokenMasks: [UInt64] = []
+            var tokenFlags: [Bool] = []
+            tokenBytes.reserveCapacity(tokens.count)
+            tokenMasks.reserveCapacity(tokens.count)
+            tokenFlags.reserveCapacity(tokens.count)
+
+            for token in tokens {
+                let isTokASCII = token.utf8.allSatisfy { $0 < 0x80 }
+                if isTokASCII {
+                    let bytes = Array(token.utf8)
+                    tokenBytes.append(bytes)
+                    tokenMasks.append(Self.computeASCIIMask(bytes))
+                    tokenFlags.append(bytes.contains { $0 >= 0x30 && $0 <= 0x39 })
+                } else {
+                    tokenBytes.append([])
+                    tokenMasks.append(Self.computeFoldedASCIIMask(token))
+                    tokenFlags.append(true)
+                }
+            }
+
+            return StemProfile(
+                normalizedStem: normalized, stemBytes: stemBytes, components: components,
+                tokens: tokens, tokenBytes: tokenBytes, tokenASCIIMasks: tokenMasks,
+                tokenHasDigitOrNonASCII: tokenFlags, stemASCIIMask: stemMask,
+                hasEligibleAlphabeticStem: PathTokenizer.hasAlphabeticWordToken(stem),
+                isASCII: isASCII
+            )
+        }
+
+        static func computeASCIIMask<S: Sequence>(_ bytes: S) -> UInt64 where S.Element == UInt8 {
+            var mask: UInt64 = 0
+            for byte in bytes {
+                if byte >= 0x61 && byte <= 0x7A {
+                    mask |= UInt64(1) << UInt64(byte - 0x61)
+                } else if byte >= 0x30 && byte <= 0x39 {
+                    mask |= UInt64(1) << UInt64(26 + (byte - 0x30))
+                }
+            }
+            return mask
+        }
+
+        /// Folds Latin diacritics (e.g. `ü -> u`, `é -> e`) into the 64-bit ASCII mask.
+        static func computeFoldedASCIIMask(_ text: String) -> UInt64 {
+            var mask: UInt64 = 0
+            for scalar in text.decomposedStringWithCanonicalMapping.unicodeScalars {
+                if scalar.properties.generalCategory == .nonspacingMark { continue }
+                let v = scalar.value
+                if v >= 0x61 && v <= 0x7A {
+                    mask |= UInt64(1) << UInt64(v - 0x61)
+                } else if v >= 0x41 && v <= 0x5A {
+                    mask |= UInt64(1) << UInt64(v - 0x41)
+                } else if v >= 0x30 && v <= 0x39 {
+                    mask |= UInt64(1) << UInt64(26 + (v - 0x30))
+                }
+            }
+            return mask
+        }
+
+        func matches(_ term: StemMatchTerm) -> Bool {
+            if term.hasSeparators {
+                if term.isASCII {
+                    if (stemASCIIMask & term.asciiLetterMask) != term.asciiLetterMask { return false }
+                    if isASCII && stemBytes.count < term.asciiBytes.count { return false }
+                }
+                return PathTokenizer.containsContiguous(term.components, in: components)
+            }
+
+            if term.hasDigits {
+                if term.isASCII && (stemASCIIMask & term.asciiLetterMask) != term.asciiLetterMask {
+                    return false
+                }
+                if components.contains(term.normalized) { return true }
+                return !term.isPureNumeric
+                    && !term.subTokens.isEmpty
+                    && PathTokenizer.containsContiguous(term.subTokens, in: tokens)
+            }
+
+            if term.isEastAsianShort {
+                return !isASCII && normalizedStem.contains(term.normalized)
+            }
+
+            let termLength = term.isASCII ? term.asciiBytes.count : term.chars.count
+            if termLength <= 3 {
+                if term.requiresNonASCII && isASCII { return false }
+                return components.contains(term.normalized) || tokens.contains(term.normalized)
+            }
+
+            let maxDist = term.maxTokenEditDistance
+            if term.requiresNonASCII && isASCII { return false }
+            let qMask = term.asciiLetterMask
+            if qMask != 0 && (qMask & ~stemASCIIMask).nonzeroBitCount > maxDist {
+                return false
+            }
+
+            if term.isASCII {
+                let qBytes = term.asciiBytes
+                if isASCII ? Self.asciiContains(qBytes, in: stemBytes)
+                           : (qBytes.count <= normalizedStem.utf8.count && normalizedStem.contains(term.normalized))
+                {
+                    return true
+                }
+                return matchesFuzzy(qBytes, qMask: qMask, maxDist: maxDist, symmetricMask: true, skipDigitOrNonASCII: true) { tokenBytes[$0] }
+            }
+
+            // Non-ASCII longer word term (e.g. Müller, café): stem mask already filtered mismatches.
+            if normalizedStem.contains(term.normalized) { return true }
+            return matchesFuzzy(term.chars, qMask: qMask, maxDist: maxDist, symmetricMask: false, skipDigitOrNonASCII: false) { Array(tokens[$0]) }
+        }
+
+        private func matchesFuzzy<T: Equatable>(
+            _ query: [T],
+            qMask: UInt64,
+            maxDist: Int,
+            symmetricMask: Bool,
+            skipDigitOrNonASCII: Bool,
+            elementsAt: (Int) -> [T]
+        ) -> Bool {
+            @inline(__always)
+            func maskOK(_ candidateMask: UInt64, _ limit: Int) -> Bool {
+                if qMask != 0 && (qMask & ~candidateMask).nonzeroBitCount > limit { return false }
+                return !symmetricMask || (candidateMask & ~qMask).nonzeroBitCount <= limit
+            }
+            let qLen = query.count
+            for i in tokens.indices where !skipDigitOrNonASCII || !tokenHasDigitOrNonASCII[i] {
+                guard maskOK(tokenASCIIMasks[i], maxDist) else { continue }
+                let tok = elementsAt(i)
+                if abs(tok.count - qLen) <= maxDist, Self.boundedDL(query, first: tok, second: [], maxDistance: maxDist) != nil {
+                    return true
+                }
+            }
+            guard tokens.count >= 2 else { return false }
+            for i in 0..<(tokens.count - 1) where !skipDigitOrNonASCII || (!tokenHasDigitOrNonASCII[i] && !tokenHasDigitOrNonASCII[i + 1]) {
+                guard maskOK(tokenASCIIMasks[i] | tokenASCIIMasks[i + 1], 1) else { continue }
+                let a = elementsAt(i), b = elementsAt(i + 1)
+                if abs(a.count + b.count - qLen) <= 1, Self.boundedDL(query, first: a, second: b, maxDistance: 1) != nil {
+                    return true
+                }
+            }
+            return false
+        }
+
+        @inline(__always)
+        private static func asciiContains(_ needle: [UInt8], in haystack: [UInt8]) -> Bool {
+            let m = needle.count, n = haystack.count
+            guard m > 0, m <= n else { return false }
+            let first = needle[0]
+            for i in 0...(n - m) where haystack[i] == first {
+                var matched = true
+                for j in 1..<m where haystack[i + j] != needle[j] {
+                    matched = false
+                    break
+                }
+                if matched { return true }
+            }
+            return false
+        }
+
+        private static func boundedDL<T: Equatable>(
+            _ a: [T],
+            first: [T],
+            second: [T],
+            maxDistance: Int
+        ) -> Int? {
+            let m = a.count, firstCount = first.count, n = firstCount + second.count
+            if abs(m - n) > maxDistance { return nil }
+            if m == 0 { return n <= maxDistance ? n : nil }
+            if n == 0 { return m <= maxDistance ? m : nil }
+
+            @inline(__always)
+            func bAt(_ idx: Int) -> T { idx < firstCount ? first[idx] : second[idx - firstCount] }
+
+            let stride = n + 1
+            return withUnsafeTemporaryAllocation(of: Int.self, capacity: stride * 3) { storage in
+                guard let base = storage.baseAddress else { return nil }
+                var prev2 = base
+                var prev = base.advanced(by: stride)
+                var curr = base.advanced(by: stride * 2)
+                for j in 0...n {
+                    prev2[j] = maxDistance + 1
+                    prev[j] = j
+                }
+                for i in 1...m {
+                    curr[0] = i
+                    var rowMin = i
+                    let ai = a[i - 1]
+                    for j in 1...n {
+                        let bj = bAt(j - 1)
+                        var best = min(prev[j] + 1, min(curr[j - 1] + 1, prev[j - 1] + (ai == bj ? 0 : 1)))
+                        if i > 1 && j > 1 && ai == bAt(j - 2) && a[i - 2] == bj {
+                            best = min(best, prev2[j - 2] + 1)
+                        }
+                        curr[j] = best
+                        if best < rowMin { rowMin = best }
+                    }
+                    if rowMin > maxDistance { return nil }
+                    let tmp = prev2; prev2 = prev; prev = curr; curr = tmp
+                }
+                return prev[n] <= maxDistance ? prev[n] : nil
+            }
+        }
+    }
+
     private struct State: Sendable {
         var items: [IndexedItem?] = []
         var charMasks: [UInt64] = []
         var nameCharMasks: [UInt64] = []
         var nameLengths: [UInt16] = []
         var kinds: [UInt8] = []
+        var stemProfiles: [StemProfile] = []
         var pathToSlot: [String: Int32] = [:]
         var idToSlot: [Int64: Int32] = [:]
         var freeSlots: [Int32] = []
@@ -186,6 +472,8 @@ public final class TrigramIndex: @unchecked Sendable {
             state.nameLengths.reserveCapacity(capacity)
             state.kinds.removeAll(keepingCapacity: true)
             state.kinds.reserveCapacity(capacity)
+            state.stemProfiles.removeAll(keepingCapacity: true)
+            state.stemProfiles.reserveCapacity(capacity)
             state.pathToSlot.removeAll(keepingCapacity: true)
             state.pathToSlot.reserveCapacity(capacity)
             state.idToSlot.removeAll(keepingCapacity: true)
@@ -214,6 +502,7 @@ public final class TrigramIndex: @unchecked Sendable {
                 state.nameCharMasks.append(PathTokenizer.charMask(for: item.lowercaseName))
                 state.nameLengths.append(Self.encodeNameLength(item.lowercaseName))
                 state.kinds.append(Self.encodeKind(item.kind))
+                state.stemProfiles.append(StemProfile.make(for: item))
                 state.pathToSlot[item.path] = slot
                 state.idToSlot[item.id] = slot
                 state.activeCount += 1
@@ -245,6 +534,7 @@ public final class TrigramIndex: @unchecked Sendable {
                 state.nameCharMasks[idx] = PathTokenizer.charMask(for: item.lowercaseName)
                 state.nameLengths[idx] = Self.encodeNameLength(item.lowercaseName)
                 state.kinds[idx] = Self.encodeKind(item.kind)
+                state.stemProfiles[idx] = StemProfile.make(for: item)
             } else {
                 slot = Int32(state.items.count)
                 state.items.append(item)
@@ -252,6 +542,7 @@ public final class TrigramIndex: @unchecked Sendable {
                 state.nameCharMasks.append(PathTokenizer.charMask(for: item.lowercaseName))
                 state.nameLengths.append(Self.encodeNameLength(item.lowercaseName))
                 state.kinds.append(Self.encodeKind(item.kind))
+                state.stemProfiles.append(StemProfile.make(for: item))
                 state.hitCounts.append(0)
                 state.hitEpochs.append(0)
                 state.selectedEpochs.append(0)
@@ -286,6 +577,7 @@ public final class TrigramIndex: @unchecked Sendable {
             state.nameCharMasks[idx] = 0
             state.nameLengths[idx] = 0
             state.kinds[idx] = Self.deletedKind
+            state.stemProfiles[idx] = .empty
 
             if state.idToSlot[oldItem.id] == slot {
                 state.idToSlot.removeValue(forKey: oldItem.id)
@@ -362,6 +654,67 @@ public final class TrigramIndex: @unchecked Sendable {
         }
     }
 
+    private static func isEligible(
+        _ profile: StemProfile,
+        requiredOOVTerms: [StemMatchTerm],
+        requireAlphabeticStem: Bool
+    ) -> Bool {
+        if requireAlphabeticStem && !profile.hasEligibleAlphabeticStem { return false }
+        for term in requiredOOVTerms where !profile.matches(term) { return false }
+        return true
+    }
+
+    func eligibleItemIDs(
+        requiredOOVTerms: [StemMatchTerm],
+        requireAlphabeticStem: Bool,
+        kindFilter: ItemKind?,
+        limit: Int
+    ) -> [Int64]? {
+        let encodedFilter = kindFilter.map(Self.encodeKind)
+        return lock.withLock { state in
+            var result: [Int64] = []
+            result.reserveCapacity(min(limit, 64))
+            for idx in state.kinds.indices {
+                let kind = state.kinds[idx]
+                if kind == Self.deletedKind { continue }
+                if let encodedFilter, kind != encodedFilter { continue }
+                guard Self.isEligible(
+                    state.stemProfiles[idx],
+                    requiredOOVTerms: requiredOOVTerms,
+                    requireAlphabeticStem: requireAlphabeticStem
+                ), let item = state.items[idx] else { continue }
+                result.append(item.id)
+                if result.count > limit { return nil }
+            }
+            return result
+        }
+    }
+
+    func withStemEligibility<T>(
+        requiredOOVTerms: [StemMatchTerm],
+        requireAlphabeticStem: Bool,
+        kindFilter: ItemKind?,
+        _ body: ((Int64) -> Bool) -> T
+    ) -> T {
+        let encodedFilter = kindFilter.map(Self.encodeKind)
+        return lock.withLockUnchecked { state in
+            body { itemID in
+                guard let slot = state.idToSlot[itemID],
+                      slot >= 0,
+                      let idx = Int(exactly: slot),
+                      idx < state.kinds.count
+                else { return false }
+                let kind = state.kinds[idx]
+                if kind == Self.deletedKind { return false }
+                if let encodedFilter, kind != encodedFilter { return false }
+                return Self.isEligible(
+                    state.stemProfiles[idx],
+                    requiredOOVTerms: requiredOOVTerms,
+                    requireAlphabeticStem: requireAlphabeticStem
+                )
+            }
+        }
+    }
     public func allActiveItems() -> [IndexedItem] {
         lock.withLock { state in
             var result: [IndexedItem] = []
@@ -591,6 +944,7 @@ public final class TrigramIndex: @unchecked Sendable {
         state.nameCharMasks[idx] = PathTokenizer.charMask(for: newItem.lowercaseName)
         state.nameLengths[idx] = Self.encodeNameLength(newItem.lowercaseName)
         state.kinds[idx] = Self.encodeKind(newItem.kind)
+        state.stemProfiles[idx] = StemProfile.make(for: newItem)
         state.pathToSlot[newItem.path] = slot
         state.idToSlot[newItem.id] = slot
     }

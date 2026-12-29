@@ -21,6 +21,13 @@ public final class HybridWordEmbedder: TextEmbedder, @unchecked Sendable {
     public static let defaultCacheCapacity: Int = 60_000
     private static let minNorm: Float = 1e-6
 
+    struct QueryTokenProfile: Sendable {
+        let term: String
+        let isInVocabulary: Bool
+        let hasDigits: Bool
+        let hasSeparators: Bool
+    }
+
     /// Returns `true` when `vector` matches `HybridWordEmbedder`'s layout and has
     /// non-zero energy in the English `NLEmbedding` semantic block (`0..<semanticDim`).
     public static func hasSemanticSignal(in vector: [Float]) -> Bool {
@@ -34,7 +41,7 @@ public final class HybridWordEmbedder: TextEmbedder, @unchecked Sendable {
         return sumSq.squareRoot() > 1e-4
     }
 
-    public let modelID: String = "hybrid-nlword-300+ngram-64-v1"
+    public let modelID: String = "hybrid-nlword-300+ngram-64-v2"
     public let dimension: Int = HybridWordEmbedder.totalDim
     public let semanticWeight: Float
     public let ngramWeight: Float
@@ -96,7 +103,7 @@ public final class HybridWordEmbedder: TextEmbedder, @unchecked Sendable {
 
         for entry in weightedTerms {
             guard entry.weight.isFinite, entry.weight > 0 else { continue }
-            let lower = entry.term.lowercased()
+            let lower = entry.term.precomposedStringWithCanonicalMapping.lowercased()
             guard !lower.isEmpty else { continue }
             if lower.count == 1, let ch = lower.first, !ch.isLetter && !ch.isNumber {
                 continue
@@ -109,6 +116,142 @@ public final class HybridWordEmbedder: TextEmbedder, @unchecked Sendable {
 
         guard !normalizedTerms.isEmpty else { return nil }
 
+        let semanticVectors = resolveSemanticVectors(for: normalizedTerms.map(\.term))
+
+        var output = [Float](repeating: 0, count: Self.totalDim)
+        var paddedScalars: [UInt32] = []
+        paddedScalars.reserveCapacity(64)
+
+        var sawSemanticMatch = false
+
+        output.withUnsafeMutableBufferPointer { dst in
+            guard let base = dst.baseAddress else { return }
+            let semanticBase = base
+            let ngramBase = base.advanced(by: Self.ngramOffset)
+
+            for (index, entry) in normalizedTerms.enumerated() {
+                var weight = entry.weight
+
+                if let semanticVec = semanticVectors[index] {
+                    sawSemanticMatch = true
+                    semanticVec.withUnsafeBufferPointer { src in
+                        guard let srcBase = src.baseAddress else { return }
+                        vDSP_vsma(
+                            srcBase,
+                            1,
+                            &weight,
+                            semanticBase,
+                            1,
+                            semanticBase,
+                            1,
+                            vDSP_Length(Self.semanticDim)
+                        )
+                    }
+                }
+
+                Self.accumulateCharNgrams(
+                    for: entry.term,
+                    weight: weight,
+                    into: ngramBase,
+                    scratch: &paddedScalars
+                )
+            }
+
+            let hasSemantic = sawSemanticMatch
+                && Self.l2Normalize(semanticBase, count: Self.semanticDim, scale: semanticWeight)
+
+            let targetNgramScale: Float = hasSemantic ? ngramWeight : 1.0
+            _ = Self.l2Normalize(ngramBase, count: Self.ngramDim, scale: targetNgramScale)
+        }
+
+        var finalNormalized = output
+        let ok = finalNormalized.withUnsafeMutableBufferPointer { dst -> Bool in
+            guard let base = dst.baseAddress else { return false }
+            return Self.l2Normalize(base, count: Self.totalDim, scale: 1.0)
+        }
+
+        return ok ? finalNormalized : nil
+    }
+
+    private static let sharedProfiler = HybridWordEmbedder()
+
+    static func profileQueryTokens(_ queryText: String, using embedder: HybridWordEmbedder? = nil) -> [QueryTokenProfile] {
+        (embedder ?? sharedProfiler).profileQueryTokens(queryText)
+    }
+
+    func profileQueryTokens(_ queryText: String) -> [QueryTokenProfile] {
+        let trimmed = queryText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        let rawParts = trimmed.split(whereSeparator: \.isWhitespace)
+        guard !rawParts.isEmpty else { return [] }
+
+        var pendingEntries: [(term: String, hasDigits: Bool, hasSeparators: Bool)] = []
+        pendingEntries.reserveCapacity(rawParts.count)
+
+        for rawPart in rawParts {
+            // NFC-normalize before trimming so NFD combining marks (e.g. cafe + U+0301) are preserved.
+            let nfc = rawPart.precomposedStringWithCanonicalMapping
+            let part = Self.trimOuterPunctuation(nfc[...])
+            guard !part.isEmpty else { continue }
+
+            let normalized = PathTokenizer.normalizeForStemMatch(part)
+            guard !normalized.isEmpty else { continue }
+            guard normalized.unicodeScalars.contains(where: { $0.properties.isAlphabetic || $0.properties.numericType != nil }) else {
+                continue
+            }
+
+            let hasDigits = normalized.unicodeScalars.contains { $0.properties.numericType != nil }
+            let hasSeparators = normalized.unicodeScalars.contains {
+                !$0.properties.isAlphabetic
+                    && $0.properties.numericType == nil
+                    && $0.properties.generalCategory != .nonspacingMark
+            }
+
+            if !hasDigits && !hasSeparators {
+                let split = PathTokenizer.tokenize(part)
+                if split.count > 1 {
+                    for sub in split {
+                        pendingEntries.append((term: sub, hasDigits: false, hasSeparators: false))
+                    }
+                    continue
+                }
+            }
+
+            pendingEntries.append((term: normalized, hasDigits: hasDigits, hasSeparators: hasSeparators))
+        }
+
+        guard !pendingEntries.isEmpty else { return [] }
+
+        let lookupTerms = pendingEntries.compactMap { entry -> String? in
+            (!entry.hasDigits && !entry.hasSeparators) ? entry.term : nil
+        }
+        let semanticLookup = lookupTerms.isEmpty ? [] : resolveSemanticVectors(for: lookupTerms)
+        var lookupIndex = 0
+
+        var profiles: [QueryTokenProfile] = []
+        profiles.reserveCapacity(pendingEntries.count)
+        for entry in pendingEntries {
+            let inVocab: Bool
+            if !entry.hasDigits && !entry.hasSeparators {
+                inVocab = semanticLookup[lookupIndex] != nil
+                lookupIndex += 1
+            } else {
+                inVocab = false
+            }
+            profiles.append(
+                QueryTokenProfile(
+                    term: entry.term,
+                    isInVocabulary: inVocab,
+                    hasDigits: entry.hasDigits,
+                    hasSeparators: entry.hasSeparators
+                )
+            )
+        }
+        return profiles
+    }
+
+    private func resolveSemanticVectors(for terms: [String]) -> [[Float]?] {
         struct PendingMiss {
             let index: Int
             let term: String
@@ -116,22 +259,21 @@ public final class HybridWordEmbedder: TextEmbedder, @unchecked Sendable {
             let cachedSingular: [Float]??
         }
 
-        let finalTerms = normalizedTerms
         var (semanticVectors, misses) = cacheLock.withLock { cache -> ([[Float]?], [PendingMiss]) in
-            var resolved = [[Float]?](repeating: nil, count: finalTerms.count)
+            var resolved = [[Float]?](repeating: nil, count: terms.count)
             var pending: [PendingMiss] = []
-            for (index, entry) in finalTerms.enumerated() {
-                if let hit = cache.get(entry.term) {
+            for (index, term) in terms.enumerated() {
+                if let hit = cache.get(term) {
                     resolved[index] = hit
                 } else {
-                    let singular: String? = (entry.term.count > 3 && entry.term.hasSuffix("s"))
-                        ? String(entry.term.dropLast())
+                    let singular: String? = (term.count > 3 && term.hasSuffix("s"))
+                        ? String(term.dropLast())
                         : nil
                     let cachedSingular: [Float]?? = singular.flatMap { cache.get($0) }
                     pending.append(
                         PendingMiss(
                             index: index,
-                            term: entry.term,
+                            term: term,
                             singularFallback: singular,
                             cachedSingular: cachedSingular
                         )
@@ -199,59 +341,29 @@ public final class HybridWordEmbedder: TextEmbedder, @unchecked Sendable {
             }
         }
 
-        var output = [Float](repeating: 0, count: Self.totalDim)
-        var paddedBytes: [UInt8] = []
-        paddedBytes.reserveCapacity(64)
+        return semanticVectors
+    }
 
-        var sawSemanticMatch = false
-
-        output.withUnsafeMutableBufferPointer { dst in
-            guard let base = dst.baseAddress else { return }
-            let semanticBase = base
-            let ngramBase = base.advanced(by: Self.ngramOffset)
-
-            for (index, entry) in normalizedTerms.enumerated() {
-                var weight = entry.weight
-
-                if let semanticVec = semanticVectors[index] {
-                    sawSemanticMatch = true
-                    semanticVec.withUnsafeBufferPointer { src in
-                        guard let srcBase = src.baseAddress else { return }
-                        vDSP_vsma(
-                            srcBase,
-                            1,
-                            &weight,
-                            semanticBase,
-                            1,
-                            semanticBase,
-                            1,
-                            vDSP_Length(Self.semanticDim)
-                        )
-                    }
-                }
-
-                Self.accumulateCharNgrams(
-                    for: entry.term,
-                    weight: weight,
-                    into: ngramBase,
-                    scratch: &paddedBytes
-                )
+    private static func trimOuterPunctuation(_ slice: Substring) -> String {
+        let scalars = slice.unicodeScalars
+        var start = scalars.startIndex
+        var end = scalars.endIndex
+        while start < end {
+            let s = scalars[start]
+            if s.properties.isAlphabetic || s.properties.numericType != nil {
+                break
             }
-
-            let hasSemantic = sawSemanticMatch
-                && Self.l2Normalize(semanticBase, count: Self.semanticDim, scale: semanticWeight)
-
-            let targetNgramScale: Float = hasSemantic ? ngramWeight : 1.0
-            _ = Self.l2Normalize(ngramBase, count: Self.ngramDim, scale: targetNgramScale)
+            start = scalars.index(after: start)
         }
-
-        var finalNormalized = output
-        let ok = finalNormalized.withUnsafeMutableBufferPointer { dst -> Bool in
-            guard let base = dst.baseAddress else { return false }
-            return Self.l2Normalize(base, count: Self.totalDim, scale: 1.0)
+        while end > start {
+            let prev = scalars.index(before: end)
+            let s = scalars[prev]
+            if s.properties.isAlphabetic || s.properties.numericType != nil {
+                break
+            }
+            end = prev
         }
-
-        return ok ? finalNormalized : nil
+        return String(scalars[start..<end])
     }
 
     private static func fetchFloatVector(for token: String, embedding: NLEmbedding) -> [Float]? {
@@ -270,32 +382,36 @@ public final class HybridWordEmbedder: TextEmbedder, @unchecked Sendable {
     }
 
     private static func accumulateCharNgrams(
-        for lower: String,
+        for nfcLower: String,
         weight: Float,
         into ngramBase: UnsafeMutablePointer<Float>,
-        scratch: inout [UInt8]
+        scratch: inout [UInt32]
     ) {
         scratch.removeAll(keepingCapacity: true)
-        scratch.append(UInt8(ascii: "^"))
-        scratch.append(contentsOf: lower.utf8)
-        scratch.append(UInt8(ascii: "$"))
+        scratch.append(0x5E) // '^'
+        var scalarCount = 0
+        for scalar in nfcLower.unicodeScalars {
+            scratch.append(scalar.value)
+            scalarCount += 1
+        }
+        scratch.append(0x24) // '$'
 
         let paddedCount = scratch.count
         scratch.withUnsafeBufferPointer { buf in
-            guard let bytes = buf.baseAddress else { return }
+            guard let scalars = buf.baseAddress else { return }
 
             if paddedCount >= 3 {
                 for start in 0...(paddedCount - 3) {
-                    let hash = fnv1aSplitMix64(bytes: bytes, start: start, length: 3)
+                    let hash = fnv1aSplitMix64(scalars: scalars, start: start, length: 3)
                     let bucket = Int(hash & UInt64(ngramDim - 1))
                     let sign: Float = (hash & (UInt64(1) << 63)) == 0 ? 1.0 : -1.0
                     ngramBase[bucket] += sign * weight
                 }
             }
 
-            // Include the raw 2-gram for 2-character tokens (e.g., "go", "ai", "db").
-            if lower.count == 2 && paddedCount == 4 {
-                let hash = fnv1aSplitMix64(bytes: bytes, start: 1, length: 2)
+            // Include the raw 2-gram for 2-scalar tokens (e.g., "go", "ai", "db", "保密", "ﾒﾓ").
+            if scalarCount == 2 && paddedCount == 4 {
+                let hash = fnv1aSplitMix64(scalars: scalars, start: 1, length: 2)
                 let bucket = Int(hash & UInt64(ngramDim - 1))
                 let sign: Float = (hash & (UInt64(1) << 63)) == 0 ? 1.0 : -1.0
                 ngramBase[bucket] += sign * weight
@@ -305,7 +421,7 @@ public final class HybridWordEmbedder: TextEmbedder, @unchecked Sendable {
 
     @inline(__always)
     private static func fnv1aSplitMix64(
-        bytes: UnsafePointer<UInt8>,
+        scalars: UnsafePointer<UInt32>,
         start: Int,
         length: Int
     ) -> UInt64 {
@@ -313,8 +429,23 @@ public final class HybridWordEmbedder: TextEmbedder, @unchecked Sendable {
         let end = start + length
         var i = start
         while i < end {
-            h ^= UInt64(bytes[i])
-            h &*= 0x100000001b3
+            let code = scalars[i]
+            if code < 0x80 {
+                // Keep ASCII n-gram hashing identical to single-byte FNV-1a.
+                h ^= UInt64(code)
+                h &*= 0x100000001b3
+            } else {
+                // Mix non-ASCII Unicode scalar code point cleanly with tag byte 0xFF
+                // so multi-byte scalar boundaries can never alias with UTF-8 byte windows.
+                h ^= 0xFF
+                h &*= 0x100000001b3
+                h ^= UInt64(code & 0xFF)
+                h &*= 0x100000001b3
+                h ^= UInt64((code >> 8) & 0xFF)
+                h &*= 0x100000001b3
+                h ^= UInt64((code >> 16) & 0xFF)
+                h &*= 0x100000001b3
+            }
             i &+= 1
         }
         // SplitMix64 finalizer for uniform bucket and sign bit distribution.

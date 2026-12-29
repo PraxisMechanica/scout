@@ -219,6 +219,21 @@ public final class VectorIndex: @unchecked Sendable {
         topK: Int,
         minSimilarity: Float = 0.36
     ) -> [VectorHit] {
+        search(
+            queryVector: queryVector,
+            topK: topK,
+            minSimilarity: minSimilarity,
+            where: { _ in true }
+        )
+    }
+
+    /// Searches for up to `topK` eligible items with cosine similarity `>= minSimilarity`, sorted descending.
+    public func search(
+        queryVector: [Float],
+        topK: Int,
+        minSimilarity: Float = 0.36,
+        where isEligible: (Int64) -> Bool
+    ) -> [VectorHit] {
         guard dimension > 0,
               topK > 0,
               !minSimilarity.isNaN,
@@ -234,47 +249,177 @@ public final class VectorIndex: @unchecked Sendable {
         }
 
         let finalQuery = normalizedQuery
-
-        return lock.withLock { storage -> [VectorHit] in
+        return lock.withLockUnchecked { storage -> [VectorHit] in
             let rowCount = storage.rowItemIDs.count
             guard rowCount > 0 else { return [] }
-
-            if storage.scoreBuffer.count < rowCount {
-                storage.scoreBuffer = [Float](repeating: 0, count: rowCount)
-            }
-
-            storage.matrix.withUnsafeBufferPointer { matrixBuf in
-                guard let matrixBase = matrixBuf.baseAddress else { return }
-                finalQuery.withUnsafeBufferPointer { queryBuf in
-                    guard let queryBase = queryBuf.baseAddress else { return }
-                    storage.scoreBuffer.withUnsafeMutableBufferPointer { scoreBuf in
-                        guard let scoreBase = scoreBuf.baseAddress else { return }
-                        cblas_sgemv(
-                            CblasRowMajor,
-                            CblasNoTrans,
-                            rowCount,
-                            dim,
-                            1.0,
-                            matrixBase,
-                            dim,
-                            queryBase,
-                            1,
-                            0.0,
-                            scoreBase,
-                            1
-                        )
-                    }
-                }
-            }
-
-            let targetK = min(topK, rowCount)
+            Self.scoreRowsLocked(&storage, query: finalQuery, offset: 0, columns: dim, dimension: dim)
             return Self.selectTopK(
                 scores: storage.scoreBuffer,
                 rowItemIDs: storage.rowItemIDs,
                 rowCount: rowCount,
-                topK: targetK,
-                minSimilarity: minSimilarity
+                topK: min(topK, rowCount),
+                minSimilarity: minSimilarity,
+                isEligible: isEligible
             )
+        }
+    }
+
+    /// Searches a contiguous sub-slice `[offset, offset + length)` using cosine similarity
+    /// over that slice alone, with overflow-safe bounds checks and inline eligibility filtering.
+    public func searchNgramSlice(
+        queryVector: [Float],
+        offset: Int = 300,
+        length: Int = 64,
+        topK: Int,
+        minSimilarity: Float = 0.36
+    ) -> [VectorHit] {
+        searchNgramSlice(queryVector: queryVector, offset: offset, length: length, topK: topK, minSimilarity: minSimilarity) { _ in true }
+    }
+
+    /// Searches a contiguous sub-slice `[offset, offset + length)` using cosine similarity
+    /// over that slice alone, with overflow-safe bounds checks and inline eligibility filtering.
+    public func searchNgramSlice(
+        queryVector: [Float],
+        offset: Int = 300,
+        length: Int = 64,
+        topK: Int,
+        minSimilarity: Float = 0.36,
+        where isEligible: (Int64) -> Bool
+    ) -> [VectorHit] {
+        guard dimension > 0, topK > 0, length > 0, offset >= 0, offset <= dimension,
+              length <= dimension - offset, queryVector.count == dimension,
+              !minSimilarity.isNaN, minSimilarity <= 1.0
+        else { return [] }
+
+        let dim = dimension
+        let sliceLen = vDSP_Length(length)
+        var normalizedQuerySlice = [Float](repeating: 0, count: length)
+        guard Self.normalizeSlice(queryVector, offset: offset, length: length, into: &normalizedQuerySlice) else {
+            return []
+        }
+
+        let finalQuery = normalizedQuerySlice
+        return lock.withLockUnchecked { storage -> [VectorHit] in
+            let rowCount = storage.rowItemIDs.count
+            guard rowCount > 0 else { return [] }
+            Self.scoreRowsLocked(&storage, query: finalQuery, offset: offset, columns: length, dimension: dim)
+            return storage.matrix.withUnsafeBufferPointer { matrixBuf in
+                guard let matrixBase = matrixBuf.baseAddress else { return [] }
+                return Self.selectTopK(
+                    scores: storage.scoreBuffer,
+                    rowItemIDs: storage.rowItemIDs,
+                    rowCount: rowCount,
+                    topK: min(topK, rowCount),
+                    minSimilarity: minSimilarity,
+                    isEligible: isEligible
+                ) { row, dot, threshold in
+                    if threshold > 0 && dot <= 0 { return nil }
+                    return Self.sliceCosine(dot: dot, rowPtr: matrixBase.advanced(by: row * dim + offset), length: sliceLen)
+                }
+            }
+        }
+    }
+
+    /// Exact cosine similarity restricted to a small caller-provided list of `itemIDs`.
+    func search(queryVector: [Float], itemIDs: [Int64], topK: Int, minSimilarity: Float) -> [VectorHit] {
+        guard dimension > 0, topK > 0, !itemIDs.isEmpty, !minSimilarity.isNaN, minSimilarity <= 1.0 else {
+            return []
+        }
+        var normalizedQuery = [Float](repeating: 0, count: dimension)
+        guard Self.normalize(queryVector, dimension: dimension, into: &normalizedQuery) else { return [] }
+        let dim = dimension
+        let length = vDSP_Length(dim)
+        return searchSubset(itemIDs: itemIDs, topK: topK, minSimilarity: minSimilarity) { matrixBase, row in
+            var raw: Float = 0
+            normalizedQuery.withUnsafeBufferPointer { queryBuf in
+                guard let queryBase = queryBuf.baseAddress else { return }
+                vDSP_dotpr(matrixBase.advanced(by: row * dim), 1, queryBase, 1, &raw, length)
+            }
+            return raw
+        }
+    }
+
+    /// Exact slice cosine similarity restricted to a small caller-provided list of `itemIDs`.
+    func searchNgramSlice(
+        queryVector: [Float], offset: Int, length: Int, itemIDs: [Int64], topK: Int, minSimilarity: Float
+    ) -> [VectorHit] {
+        guard dimension > 0, topK > 0, !itemIDs.isEmpty, length > 0, offset >= 0, offset <= dimension,
+              length <= dimension - offset, queryVector.count == dimension,
+              !minSimilarity.isNaN, minSimilarity <= 1.0
+        else { return [] }
+        var normalizedQuerySlice = [Float](repeating: 0, count: length)
+        guard Self.normalizeSlice(queryVector, offset: offset, length: length, into: &normalizedQuerySlice) else {
+            return []
+        }
+        let dim = dimension
+        let sliceLen = vDSP_Length(length)
+        return searchSubset(itemIDs: itemIDs, topK: topK, minSimilarity: minSimilarity) { matrixBase, row in
+            let rowSlicePtr = matrixBase.advanced(by: row * dim + offset)
+            var dot: Float = 0
+            normalizedQuerySlice.withUnsafeBufferPointer { queryBuf in
+                guard let queryBase = queryBuf.baseAddress else { return }
+                vDSP_dotpr(rowSlicePtr, 1, queryBase, 1, &dot, sliceLen)
+            }
+            return dot.isFinite ? Self.sliceCosine(dot: dot, rowPtr: rowSlicePtr, length: sliceLen) : nil
+        }
+    }
+
+    private static func scoreRowsLocked(
+        _ storage: inout Storage, query: [Float], offset: Int, columns: Int, dimension: Int
+    ) {
+        let rowCount = storage.rowItemIDs.count
+        if storage.scoreBuffer.count < rowCount {
+            storage.scoreBuffer = [Float](repeating: 0, count: rowCount)
+        }
+        storage.matrix.withUnsafeBufferPointer { matrixBuf in
+            guard let matrixBase = matrixBuf.baseAddress else { return }
+            query.withUnsafeBufferPointer { queryBuf in
+                guard let queryBase = queryBuf.baseAddress else { return }
+                storage.scoreBuffer.withUnsafeMutableBufferPointer { scoreBuf in
+                    guard let scoreBase = scoreBuf.baseAddress else { return }
+                    cblas_sgemv(
+                        CblasRowMajor, CblasNoTrans, rowCount, columns,
+                        1.0, matrixBase.advanced(by: offset), dimension,
+                        queryBase, 1, 0.0, scoreBase, 1
+                    )
+                }
+            }
+        }
+    }
+
+    @inline(__always)
+    private static func sliceCosine(dot: Float, rowPtr: UnsafePointer<Float>, length: vDSP_Length) -> Float? {
+        var rowSumSq: Float = 0
+        vDSP_dotpr(rowPtr, 1, rowPtr, 1, &rowSumSq, length)
+        guard rowSumSq.isFinite else { return nil }
+        let rowNorm = rowSumSq.squareRoot()
+        guard rowNorm.isFinite, rowNorm > minNorm else { return nil }
+        return dot / rowNorm
+    }
+
+    private func searchSubset(
+        itemIDs: [Int64],
+        topK: Int,
+        minSimilarity: Float,
+        scoreRow: (UnsafePointer<Float>, Int) -> Float?
+    ) -> [VectorHit] {
+        lock.withLockUnchecked { storage -> [VectorHit] in
+            var hits: [VectorHit] = []
+            hits.reserveCapacity(min(topK, itemIDs.count))
+            storage.matrix.withUnsafeBufferPointer { matrixBuf in
+                guard let matrixBase = matrixBuf.baseAddress else { return }
+                for itemID in itemIDs {
+                    guard let row = storage.itemIDToRow[itemID],
+                          let raw = scoreRow(matrixBase, row),
+                          raw.isFinite
+                    else { continue }
+                    let similarity = Self.clampSimilarity(raw)
+                    guard similarity >= minSimilarity else { continue }
+                    hits.append(VectorHit(itemID: itemID, similarity: similarity))
+                }
+            }
+            hits.sort { Self.isBetter($0, than: $1) }
+            return hits.count > topK ? Array(hits.prefix(topK)) : hits
         }
     }
 
@@ -312,43 +457,69 @@ public final class VectorIndex: @unchecked Sendable {
         return value
     }
 
+    static func normalizedVector(_ source: [Float], expectedDimension: Int) -> [Float]? {
+        guard expectedDimension > 0, source.count == expectedDimension else { return nil }
+        var destination = [Float](repeating: 0, count: expectedDimension)
+        return normalize(source, dimension: expectedDimension, into: &destination) ? destination : nil
+    }
+
     private static func normalize(
         _ source: [Float],
         dimension: Int,
         into destination: inout [Float]
     ) -> Bool {
-        guard source.count == dimension, destination.count == dimension else {
-            return false
-        }
+        guard source.count == dimension, destination.count == dimension else { return false }
+        return normalizeSlice(source, offset: 0, length: dimension, into: &destination)
+    }
 
-        let length = vDSP_Length(dimension)
-        var sumSquares: Float = 0
+    /// Overflow-safe maxAbs-scaled L2 normalization of `source[offset..<offset+length]`.
+    private static func normalizeSlice(
+        _ source: [Float],
+        offset: Int,
+        length: Int,
+        into destination: inout [Float]
+    ) -> Bool {
+        guard length > 0,
+              offset >= 0,
+              offset <= source.count,
+              length <= source.count - offset,
+              destination.count == length
+        else { return false }
 
-        source.withUnsafeBufferPointer { srcBuf in
-            guard let srcBase = srcBuf.baseAddress else { return }
-            vDSP_dotpr(srcBase, 1, srcBase, 1, &sumSquares, length)
-        }
-
-        guard sumSquares.isFinite else { return false }
-        let norm = sumSquares.squareRoot()
-        guard norm.isFinite, norm > minNorm else { return false }
-
-        var inverseNorm = 1.0 / norm
-        guard inverseNorm.isFinite else { return false }
-
-        source.withUnsafeBufferPointer { srcBuf in
+        return source.withUnsafeBufferPointer { srcBuf in
             destination.withUnsafeMutableBufferPointer { dstBuf in
-                guard let srcBase = srcBuf.baseAddress, let dstBase = dstBuf.baseAddress else {
-                    return
+                guard let srcBase = srcBuf.baseAddress?.advanced(by: offset),
+                      let dstBase = dstBuf.baseAddress
+                else { return false }
+
+                var maxAbs: Double = 0
+                for i in 0..<length {
+                    let value = srcBase[i]
+                    guard value.isFinite else { return false }
+                    let absVal = abs(Double(value))
+                    if absVal > maxAbs { maxAbs = absVal }
                 }
-                vDSP_vsmul(srcBase, 1, &inverseNorm, dstBase, 1, length)
+                guard maxAbs.isFinite, maxAbs > Double(minNorm) else { return false }
+
+                let invMax = 1.0 / maxAbs
+                var sumSq: Double = 0
+                for i in 0..<length {
+                    let scaled = Double(srcBase[i]) * invMax
+                    sumSq += scaled * scaled
+                }
+                guard sumSq.isFinite else { return false }
+                let norm = sumSq.squareRoot() * maxAbs
+                guard norm.isFinite, norm > Double(minNorm) else { return false }
+
+                let invNorm = 1.0 / norm
+                for i in 0..<length {
+                    let v = Float(Double(srcBase[i]) * invNorm)
+                    guard v.isFinite else { return false }
+                    dstBase[i] = v
+                }
+                return true
             }
         }
-
-        for value in destination where !value.isFinite {
-            return false
-        }
-        return true
     }
 
     @inline(__always)
@@ -466,13 +637,15 @@ public final class VectorIndex: @unchecked Sendable {
         }
     }
 
-    /// O(N log K) min-heap selection returning hits with `similarity >= minSimilarity`, sorted desc.
+    /// O(N log K) min-heap selection returning eligible hits with clamped `similarity >= minSimilarity`, sorted desc.
     private static func selectTopK(
         scores: [Float],
         rowItemIDs: [Int64],
         rowCount: Int,
         topK: Int,
-        minSimilarity: Float
+        minSimilarity: Float,
+        isEligible: (Int64) -> Bool,
+        transform: ((Int, Float, Float) -> Float?)? = nil
     ) -> [VectorHit] {
         var heap: [VectorHit] = []
         heap.reserveCapacity(topK)
@@ -485,22 +658,35 @@ public final class VectorIndex: @unchecked Sendable {
                 }
 
                 for row in 0..<rowCount {
-                    let raw = scorePtr[row]
-                    guard raw >= threshold, raw.isFinite else { continue }
+                    let score = scorePtr[row]
+                    guard score.isFinite else { continue }
+                    let raw: Float
+                    if let transform {
+                        guard let transformed = transform(row, score, threshold), transformed.isFinite else {
+                            continue
+                        }
+                        raw = transformed
+                    } else {
+                        raw = score
+                    }
 
+                    // Clamp BEFORE threshold and heap tie-break comparisons so opposite vectors
+                    // with tiny float rounding (< -1.0) tie cleanly at -1.0.
                     let similarity = clampSimilarity(raw)
-                    guard similarity >= minSimilarity else { continue }
+                    guard similarity >= minSimilarity, similarity >= threshold else { continue }
 
                     let itemID = idPtr[row]
                     let candidate = VectorHit(itemID: itemID, similarity: similarity)
 
                     if heap.count < topK {
+                        guard isEligible(itemID) else { continue }
                         heap.append(candidate)
                         siftUp(&heap, from: heap.count - 1)
                         if heap.count == topK {
                             threshold = heap[0].similarity
                         }
                     } else if isBetter(candidate, than: heap[0]) {
+                        guard isEligible(itemID) else { continue }
                         heap[0] = candidate
                         siftDown(&heap, from: 0)
                         threshold = heap[0].similarity
