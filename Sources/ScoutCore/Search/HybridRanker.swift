@@ -190,27 +190,7 @@ public enum HybridRanker {
                 if let kindFilter, match.item.kind != kindFilter {
                     continue
                 }
-                let key: MergeKey
-                switch match.matchSource {
-                case .fileContent:
-                    key = MergeKey(
-                        path: match.item.path,
-                        matchSource: .fileContent,
-                        snippet: match.snippet
-                    )
-                case .systemSetting:
-                    key = MergeKey(
-                        path: match.actionURL ?? match.item.path,
-                        matchSource: .systemSetting,
-                        snippet: nil
-                    )
-                case .application, .filename, .semanticFilename:
-                    key = MergeKey(
-                        path: match.item.path,
-                        matchSource: nil,
-                        snippet: nil
-                    )
-                }
+                let key = mergeKey(for: match)
                 if let existing = bestByKey[key] {
                     if isBetterMergedMatch(match, than: existing) {
                         bestByKey[key] = match
@@ -231,7 +211,65 @@ public enum HybridRanker {
         return merged
     }
 
+    /// Deduplicates a single source's matches using the same key as `merge`,
+    /// keeping the best duplicate while preserving the source's ordering.
+    public static func deduplicatePreservingOrder(
+        _ matches: [SearchMatch],
+        limit: Int,
+        kindFilter: ItemKind? = nil
+    ) -> [SearchMatch] {
+        guard limit > 0, !matches.isEmpty else { return [] }
+
+        var result: [SearchMatch] = []
+        result.reserveCapacity(min(matches.count, limit))
+        var indexByKey: [MergeKey: Int] = [:]
+        indexByKey.reserveCapacity(matches.count)
+
+        for match in matches {
+            if let kindFilter, match.item.kind != kindFilter {
+                continue
+            }
+            let key = mergeKey(for: match)
+            if let existingIndex = indexByKey[key] {
+                if isBetterMergedMatch(match, than: result[existingIndex]) {
+                    result[existingIndex] = match
+                }
+            } else {
+                indexByKey[key] = result.count
+                result.append(match)
+            }
+        }
+
+        if result.count > limit {
+            return Array(result.prefix(limit))
+        }
+        return result
+    }
+
     // MARK: - Helpers
+
+    private static func mergeKey(for match: SearchMatch) -> MergeKey {
+        switch match.matchSource {
+        case .fileContent:
+            return MergeKey(
+                path: match.item.path,
+                matchSource: .fileContent,
+                snippet: match.snippet
+            )
+        case .systemSetting:
+            return MergeKey(
+                path: match.id,
+                matchSource: .systemSetting,
+                snippet: nil
+            )
+        case .application, .filename, .semanticFilename:
+            return MergeKey(
+                path: match.item.path,
+                matchSource: nil,
+                snippet: nil
+            )
+        }
+    }
 
     private static func rankEmptyQuery(
         candidates: [CandidateSignals],
@@ -381,18 +419,21 @@ public enum HybridRanker {
         )
     }
 
-    private static func compareRankedMatches(_ lhs: SearchMatch, _ rhs: SearchMatch) -> Bool {
-        if lhs.score != rhs.score {
-            return lhs.score > rhs.score
-        }
-        if lhs.lexicalScore != rhs.lexicalScore {
-            return lhs.lexicalScore > rhs.lexicalScore
-        }
+    private static func compareCoreRank(_ lhs: SearchMatch, _ rhs: SearchMatch) -> Bool? {
+        if lhs.score != rhs.score { return lhs.score > rhs.score }
+        if lhs.lexicalScore != rhs.lexicalScore { return lhs.lexicalScore > rhs.lexicalScore }
+        let lIsApp = lhs.item.kind == .application
+        let rIsApp = rhs.item.kind == .application
+        if lIsApp != rIsApp { return lIsApp }
+        if lhs.item.modifiedAt != rhs.item.modifiedAt { return lhs.item.modifiedAt > rhs.item.modifiedAt }
         let lNameCount = lhs.item.name.utf8.count
         let rNameCount = rhs.item.name.utf8.count
-        if lNameCount != rNameCount {
-            return lNameCount < rNameCount
-        }
+        if lNameCount != rNameCount { return lNameCount < rNameCount }
+        return nil
+    }
+
+    private static func compareRankedMatches(_ lhs: SearchMatch, _ rhs: SearchMatch) -> Bool {
+        if let result = compareCoreRank(lhs, rhs) { return result }
         if lhs.item.lowercasePath != rhs.item.lowercasePath {
             return lhs.item.lowercasePath < rhs.item.lowercasePath
         }
@@ -400,13 +441,7 @@ public enum HybridRanker {
     }
 
     private static func isBetterMergedMatch(_ candidate: SearchMatch, than existing: SearchMatch) -> Bool {
-        if candidate.score != existing.score {
-            return candidate.score > existing.score
-        }
-        if candidate.lexicalScore != existing.lexicalScore {
-            return candidate.lexicalScore > existing.lexicalScore
-        }
-        return candidate.item.name.utf8.count < existing.item.name.utf8.count
+        compareCoreRank(candidate, existing) ?? false
     }
 
     @inline(__always)

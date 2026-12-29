@@ -3,6 +3,9 @@ import Testing
 @testable import ScoutApp
 @testable import ScoutCore
 
+@MainActor private final class StubRegistrar: HotKeyRegistering { func register(enablePrimary: Bool, enableFallback: Bool) -> HotKeyRegistrationResult { .none }; func unregisterAll() {} }
+@MainActor private final class StubStore: SymbolicHotKeyStoring { func currentSpotlightEntry() throws -> [String: Any]? { nil }; func disableSpotlightCmdSpace() throws {}; func restoreSpotlightEntry(_ entry: [String: Any]?) throws {} }
+@MainActor private final class StubPrefs: HotkeyPreferencesStoring { var cmdSpacePreference: CmdSpacePreference = .automatic; var enableOptionSpaceFallback = true; var restoreSpotlightOnQuit = true; var spotlightOwnership: SpotlightOwnershipRecord? }
 @Suite("SearchViewModel Selection Recording")
 struct SearchViewModelSelectionTests {
     @MainActor
@@ -27,6 +30,7 @@ struct SearchViewModelSelectionTests {
         var copied: [String] = []
         let vm = SearchViewModel(
             engine: engine,
+            hotkeyCoordinator: ScoutHotkeyCoordinator(registrar: StubRegistrar(), store: StubStore(), preferences: StubPrefs()),
             openURL: { _ in shouldOpenSucceed },
             revealURLs: { _ in },
             copyText: { copied.append($0) }
@@ -62,7 +66,7 @@ struct SearchViewModelSelectionTests {
             config: SearchConfig(roots: [], excludedDirectoryNames: [], excludedPathPrefixes: [], databasePath: ":memory:", maxDepth: 1, maxIndexedItems: 10, enableVectorSearch: false, enableSystemSettings: true),
             systemSettingsCatalog: StaticSystemSettingsCatalog()
         )
-        let svm = SearchViewModel(engine: settingsEngine, openURL: { openedURLs.append($0); return true }, revealURLs: { _ in }, copyText: { _ in })
+        let svm = SearchViewModel(engine: settingsEngine, hotkeyCoordinator: ScoutHotkeyCoordinator(registrar: StubRegistrar(), store: StubStore(), preferences: StubPrefs()), openURL: { openedURLs.append($0); return true }, revealURLs: { _ in }, copyText: { _ in })
         svm.query = "blu"
         for _ in 0..<50 where svm.matches.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
         let btIdx = try #require(svm.matches.firstIndex { $0.matchSource == .systemSetting && $0.item.name == "Bluetooth" })

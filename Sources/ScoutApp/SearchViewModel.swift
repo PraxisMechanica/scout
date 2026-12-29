@@ -78,7 +78,7 @@ final class SearchViewModel: ObservableObject {
     let hotkeyCoordinator: ScoutHotkeyCoordinator
     let iconCache: IconCache
     private let spotlightSource: SpotlightSearchSource
-    private let systemSettingsSource: SystemSettingsSearchSource
+    private let systemSettingsSource: SystemSettingsSearchSource?
     private let openURL: (URL) -> Bool
     private let revealURLs: ([URL]) -> Void
     private let copyText: (String) -> Void
@@ -134,9 +134,11 @@ final class SearchViewModel: ObservableObject {
         self.hotkeyState = hotkeyCoordinator.state
         self.iconCache = iconCache ?? IconCache()
         self.spotlightSource = spotlightSource
-        self.systemSettingsSource = systemSettingsSource
-            ?? engine.systemSettingsSource
-            ?? SystemSettingsSearchSource(database: engine.database)
+        if engine.config.enableSystemSettings {
+            self.systemSettingsSource = systemSettingsSource ?? engine.systemSettingsSource
+        } else {
+            self.systemSettingsSource = nil
+        }
         self.openURL = openURL
         self.revealURLs = revealURLs
         self.copyText = copyText
@@ -546,13 +548,21 @@ final class SearchViewModel: ObservableObject {
                 let clock = ContinuousClock()
                 let start = clock.now
                 let parsed = ParsedQuery(rawQuery)
-                async let spotlightHits = spotlightSource.search(query: parsed, limit: 25)
-                async let settingsHits = systemSettingsSource.search(query: parsed, limit: 25)
-                let results = HybridRanker.merge(
-                    sourceMatches: [await settingsHits, await spotlightHits],
-                    limit: 25,
-                    kindFilter: parsed.kindFilter
-                )
+                let results: [SearchMatch]
+                if let systemSettingsSource {
+                    async let spotlightHits = spotlightSource.search(query: parsed, limit: 25)
+                    async let settingsHits = systemSettingsSource.search(query: parsed, limit: 25)
+                    let nonEmpty = [await settingsHits, await spotlightHits].filter { !$0.isEmpty }
+                    results = nonEmpty.count == 1
+                        ? HybridRanker.deduplicatePreservingOrder(nonEmpty[0], limit: 25, kindFilter: parsed.kindFilter)
+                        : HybridRanker.merge(sourceMatches: nonEmpty, limit: 25, kindFilter: parsed.kindFilter)
+                } else {
+                    results = HybridRanker.deduplicatePreservingOrder(
+                        await spotlightSource.search(query: parsed, limit: 25),
+                        limit: 25,
+                        kindFilter: parsed.kindFilter
+                    )
+                }
                 let duration = start.duration(to: clock.now)
                 let elapsedMs = Double(duration.components.seconds) * 1_000.0
                     + Double(duration.components.attoseconds) / 1_000_000_000_000_000.0

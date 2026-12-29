@@ -58,6 +58,7 @@ let package = Package(
                 .linkedFramework("Accelerate"),
                 .linkedFramework("NaturalLanguage"),
                 .linkedFramework("CoreServices"),
+                .linkedFramework("IOKit"),
                 .linkedLibrary("sqlite3"),
             ]
         ),

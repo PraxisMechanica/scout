@@ -418,6 +418,11 @@ struct SearchHUDView: View {
             return "Tab Switch  ·  ↩ Open \(launcher.displayName)  ·  Esc Hide"
         }
         let toggle = viewModel.activeShortcutLabel == "None" ? "No Shortcut" : "\(viewModel.activeShortcutLabel) Toggle"
+        if viewModel.matches.indices.contains(viewModel.selectedIndex),
+           viewModel.matches[viewModel.selectedIndex].matchSource == .systemSetting
+        {
+            return "\(toggle)  ·  Tab Switch  ·  ↩ Open  ·  ⌥↩ Copy URL  ·  Esc Hide"
+        }
         return "\(toggle)  ·  Tab Switch  ·  ↩ Open  ·  ⌘↩ Finder  ·  ⌘⇧F Spotlight  ·  ⌘Y QuickLook"
     }
 
@@ -434,7 +439,10 @@ struct SearchHUDView: View {
                 let formattedMs = String(format: "%.1f ms", viewModel.elapsedMilliseconds)
                 let count = viewModel.matches.count
                 let hitLabel = count == 1 ? "1 hit" : "\(count) hits"
-                return "\(hitLabel) · \(formattedMs) · mds"
+                let isSettingsOnly = !viewModel.matches.isEmpty
+                    && viewModel.matches.allSatisfy { $0.matchSource == .systemSetting }
+                let sourceLabel = isSettingsOnly ? "settings" : "mds"
+                return "\(hitLabel) · \(formattedMs) · \(sourceLabel)"
             }
             return "mds"
         }
