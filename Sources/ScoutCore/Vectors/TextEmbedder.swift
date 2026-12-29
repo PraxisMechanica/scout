@@ -21,6 +21,19 @@ public final class HybridWordEmbedder: TextEmbedder, @unchecked Sendable {
     public static let defaultCacheCapacity: Int = 60_000
     private static let minNorm: Float = 1e-6
 
+    /// Returns `true` when `vector` matches `HybridWordEmbedder`'s layout and has
+    /// non-zero energy in the English `NLEmbedding` semantic block (`0..<semanticDim`).
+    public static func hasSemanticSignal(in vector: [Float]) -> Bool {
+        guard vector.count == totalDim else { return false }
+        var sumSq: Float = 0
+        vector.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            vDSP_svesq(base, 1, &sumSq, vDSP_Length(semanticDim))
+        }
+        guard sumSq.isFinite else { return false }
+        return sumSq.squareRoot() > 1e-4
+    }
+
     public let modelID: String = "hybrid-nlword-300+ngram-64-v1"
     public let dimension: Int = HybridWordEmbedder.totalDim
     public let semanticWeight: Float

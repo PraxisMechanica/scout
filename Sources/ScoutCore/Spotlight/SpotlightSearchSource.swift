@@ -132,6 +132,34 @@ public protocol SpotlightMetadataBackend: Sendable {
 
 // MARK: - Production macOS NSMetadataQuery Adapter
 
+public struct SpotlightCandidate: Sendable, Hashable {
+    public let path: String
+    public let displayName: String
+    public let kind: ItemKind
+    public let modifiedAt: TimeInterval
+    public let size: Int64
+    public let kindLabel: String
+    public let contentRelevance: Double
+
+    public init(
+        path: String,
+        displayName: String,
+        kind: ItemKind,
+        modifiedAt: TimeInterval = 0,
+        size: Int64 = 0,
+        kindLabel: String = "",
+        contentRelevance: Double = 0
+    ) {
+        self.path = path
+        self.displayName = displayName
+        self.kind = kind
+        self.modifiedAt = modifiedAt
+        self.size = size
+        self.kindLabel = kindLabel
+        self.contentRelevance = contentRelevance
+    }
+}
+
 public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchecked Sendable {
     public let timeoutSeconds: TimeInterval
 
@@ -141,11 +169,138 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
         "/System/Applications",
     ]
 
+    private static let allowedLibraryPrefixes: [String] = [
+        "/Library/Mail/",
+        "/Library/Mobile Documents/",
+        "/Library/CloudStorage/",
+    ]
+
+    private static let excludedPathSegments: [String] = [
+        "/node_modules/",
+        "/__pycache__/",
+        "/target/debug/",
+        "/target/release/",
+    ]
+
     private static let applicationContentType = "com.apple.application-bundle"
     private static let folderContentType = "public.folder"
 
-    public init(timeoutSeconds: TimeInterval = 1.5) {
+    public init(timeoutSeconds: TimeInterval = 0.65) {
         self.timeoutSeconds = timeoutSeconds
+    }
+
+    public static func isNoisePath(_ path: String) -> Bool {
+        guard !path.isEmpty else { return true }
+
+        // Exclude internal macOS / browser / app support noise under `/Library/`
+        // while keeping user-facing Library locations.
+        if let libraryRange = path.range(of: "/Library/") {
+            let fromLibrary = path[libraryRange.lowerBound...]
+            let isAllowed = allowedLibraryPrefixes.contains { fromLibrary.hasPrefix($0) }
+            if !isAllowed {
+                return true
+            }
+        }
+
+        for segment in excludedPathSegments where path.contains(segment) {
+            return true
+        }
+
+        // Exclude paths containing hidden dot-directory segments (e.g. `/.git/`,
+        // `/.cache/`, `/.venv/`, `/.hermes/`) while keeping regular dotfiles like `~/.zshrc`.
+        let components = path.split(separator: "/")
+        if components.count > 1 {
+            for component in components.dropLast() where component.hasPrefix(".") && component.count > 1 {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    public static func rankSpotlightCandidates(
+        _ candidates: [SpotlightCandidate],
+        query: ParsedQuery,
+        limit: Int
+    ) -> [SearchMatch] {
+        guard limit > 0, !candidates.isEmpty else { return [] }
+
+        let prepared = FuzzyMatcher.prepare(query)
+        var matches: [SearchMatch] = []
+        matches.reserveCapacity(min(candidates.count, max(limit * 4, 64)))
+        var seenPaths: Set<String> = []
+
+        for candidate in candidates {
+            let path = candidate.path
+            guard !path.isEmpty, !isNoisePath(path) else { continue }
+            guard seenPaths.insert(path).inserted else { continue }
+
+            let trimmedName = candidate.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayName = trimmedName.isEmpty ? (path as NSString).lastPathComponent : trimmedName
+            let kindLabel = candidate.kindLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawRelevance = candidate.contentRelevance.isFinite ? candidate.contentRelevance : 0
+            let relevance = min(1.0, max(0.0, rawRelevance))
+
+            let item = IndexedItem(
+                id: stableNegativeID(for: "spotlight:\(path)"),
+                path: path,
+                name: displayName,
+                kind: candidate.kind,
+                modifiedAt: candidate.modifiedAt,
+                size: candidate.size
+            )
+
+            let fuzzy = FuzzyMatcher.score(prepared: prepared, item: item)
+            let matchedInName = fuzzy.map { !$0.matchedRanges.isEmpty } ?? false
+
+            let matchSource: MatchSource
+            let matchedRanges: [MatchedRange]
+            let snippet: String?
+            let score: Double
+            let lexicalScore: Double
+
+            if matchedInName, let fuzzy {
+                matchSource = candidate.kind == .application ? .application : .filename
+                matchedRanges = fuzzy.matchedRanges
+                snippet = nil
+                score = fuzzy.score + (candidate.kind == .application ? 180.0 : 40.0) + relevance * 60.0
+                lexicalScore = fuzzy.score
+            } else {
+                matchSource = .fileContent
+                matchedRanges = []
+                snippet = contentKindDescription(kindLabel: kindLabel)
+                score = min(fuzzy?.score ?? 0, 260.0) + 120.0 + relevance * 120.0
+                lexicalScore = fuzzy?.score ?? 0
+            }
+
+            matches.append(
+                SearchMatch(
+                    id: "spotlight:\(path)",
+                    item: item,
+                    score: score,
+                    lexicalScore: lexicalScore,
+                    semanticScore: 0,
+                    frecencyScore: 0,
+                    matchedRanges: matchedRanges,
+                    snippet: snippet,
+                    matchSource: matchSource
+                )
+            )
+        }
+
+        matches.sort { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            if lhs.lexicalScore != rhs.lexicalScore { return lhs.lexicalScore > rhs.lexicalScore }
+            if lhs.item.modifiedAt != rhs.item.modifiedAt { return lhs.item.modifiedAt > rhs.item.modifiedAt }
+            let nameCmp = lhs.item.name.localizedCaseInsensitiveCompare(rhs.item.name)
+            if nameCmp != .orderedSame { return nameCmp == .orderedAscending }
+            return lhs.id < rhs.id
+        }
+
+        if matches.count > limit {
+            return Array(matches.prefix(limit))
+        }
+        return matches
     }
 
     public static func buildPredicate(for query: ParsedQuery) -> NSPredicate? {
@@ -255,9 +410,10 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
         query: ParsedQuery,
         limit: Int
     ) -> [SearchMatch] {
-        let prepared = FuzzyMatcher.prepare(query)
         let count = metadataQuery.resultCount
-        guard count > 0 else { return [] }
+        guard count > 0, limit > 0 else { return [] }
+
+        let maxScan = min(count, max(limit * 20, 400))
 
         let pathKey = kMDItemPath as String
         let displayNameKey = kMDItemDisplayName as String
@@ -265,17 +421,20 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
         let modifiedDateKey = kMDItemFSContentChangeDate as String
         let sizeKey = kMDItemFSSize as String
         let kindKey = kMDItemKind as String
+        let relevanceKey = NSMetadataQueryResultContentRelevanceAttribute
 
-        var matches: [SearchMatch] = []
-        matches.reserveCapacity(min(limit, count))
+        var candidates: [SpotlightCandidate] = []
+        candidates.reserveCapacity(min(maxScan, max(limit * 4, 64)))
         var seenPaths: Set<String> = []
 
-        for index in 0..<count {
-            if matches.count >= limit { break }
+        for index in 0..<maxScan {
             guard let mdItem = metadataQuery.result(at: index) as? NSMetadataItem else {
                 continue
             }
-            guard let path = mdItem.value(forAttribute: pathKey) as? String, !path.isEmpty else {
+            guard let path = mdItem.value(forAttribute: pathKey) as? String,
+                  !path.isEmpty,
+                  !isNoisePath(path)
+            else {
                 continue
             }
             guard seenPaths.insert(path).inserted else {
@@ -299,56 +458,22 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
             let size = (mdItem.value(forAttribute: sizeKey) as? NSNumber)?.int64Value ?? 0
             let kindLabel = (mdItem.value(forAttribute: kindKey) as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let relevance = (mdItem.value(forAttribute: relevanceKey) as? NSNumber)?.doubleValue ?? 0
 
-            let item = IndexedItem(
-                id: stableNegativeID(for: "spotlight:\(path)"),
-                path: path,
-                name: displayName,
-                kind: kind,
-                modifiedAt: modifiedAt,
-                size: size
-            )
-
-            let fuzzy = FuzzyMatcher.score(prepared: prepared, item: item)
-            let matchedInName = fuzzy.map { !$0.matchedRanges.isEmpty } ?? false
-
-            let matchSource: MatchSource
-            let matchedRanges: [MatchedRange]
-            let snippet: String?
-            let score: Double
-            let lexicalScore: Double
-
-            if matchedInName, let fuzzy {
-                matchSource = kind == .application ? .application : .filename
-                matchedRanges = fuzzy.matchedRanges
-                snippet = nil
-                score = fuzzy.score
-                lexicalScore = fuzzy.score
-            } else {
-                matchSource = .fileContent
-                matchedRanges = []
-                snippet = contentKindDescription(kindLabel: kindLabel)
-                let fallbackScore = max(1.0, 220.0 - Double(index) * 0.5)
-                score = fuzzy?.score ?? fallbackScore
-                lexicalScore = fuzzy?.score ?? 0
-            }
-
-            matches.append(
-                SearchMatch(
-                    id: "spotlight:\(path)",
-                    item: item,
-                    score: score,
-                    lexicalScore: lexicalScore,
-                    semanticScore: 0,
-                    frecencyScore: 0,
-                    matchedRanges: matchedRanges,
-                    snippet: snippet,
-                    matchSource: matchSource
+            candidates.append(
+                SpotlightCandidate(
+                    path: path,
+                    displayName: displayName,
+                    kind: kind,
+                    modifiedAt: modifiedAt,
+                    size: size,
+                    kindLabel: kindLabel,
+                    contentRelevance: relevance
                 )
             )
         }
 
-        return matches
+        return rankSpotlightCandidates(candidates, query: query, limit: limit)
     }
 
     private static func classifyKind(contentTypes: [String]) -> ItemKind {
@@ -384,6 +509,8 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
         // Accessed exclusively on the main actor.
         private var metadataQuery: NSMetadataQuery?
         private var finishObserver: NSObjectProtocol?
+        private var progressObserver: NSObjectProtocol?
+        private var startTime: CFAbsoluteTime = 0
         private var timeoutWorkItem: DispatchWorkItem?
 
         init(
@@ -428,11 +555,28 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
             mdQuery.predicate = predicate
             mdQuery.searchScopes = NSMetadataSpotlightBackend.defaultSearchScopes
             mdQuery.sortDescriptors = [
+                NSSortDescriptor(key: NSMetadataQueryResultContentRelevanceAttribute, ascending: false),
                 NSSortDescriptor(key: kMDItemLastUsedDate as String, ascending: false),
-                NSSortDescriptor(key: kMDItemFSContentChangeDate as String, ascending: false),
             ]
 
             metadataQuery = mdQuery
+            startTime = CFAbsoluteTimeGetCurrent()
+
+            let earlyResultThreshold = max(limit * 16, 250)
+            let progressObs = NotificationCenter.default.addObserver(
+                forName: .NSMetadataQueryGatheringProgress,
+                object: mdQuery,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, let activeQuery = self.metadataQuery else { return }
+                    let elapsed = CFAbsoluteTimeGetCurrent() - self.startTime
+                    if activeQuery.resultCount >= earlyResultThreshold && elapsed >= 0.20 {
+                        self.completeOnMainActor(collectResults: true)
+                    }
+                }
+            }
+            progressObserver = progressObs
 
             let observer = NotificationCenter.default.addObserver(
                 forName: .NSMetadataQueryDidFinishGathering,
@@ -528,6 +672,11 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
 
             timeoutWorkItem?.cancel()
             timeoutWorkItem = nil
+
+            if let observer = progressObserver {
+                NotificationCenter.default.removeObserver(observer)
+                progressObserver = nil
+            }
 
             if let observer = finishObserver {
                 NotificationCenter.default.removeObserver(observer)
