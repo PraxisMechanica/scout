@@ -183,27 +183,33 @@ struct PhraseFrecencyAndAppRankingTests {
         #expect(after.matches.first?.matchSource == .systemSetting && after.matches.first?.item.name == "Bluetooth")
     }
 
-    @Test("Candidate-cap recall survives SQLite reopen for non-empty and empty queries")
+    @Test("Empty queries return no results while candidate-cap recall survives SQLite reopen for non-empty and kind-filter queries")
     func candidateCapRecallAndWalPersistence() async throws {
         let (dir, dbPath) = try makeTempDBPath()
         defer { try? FileManager.default.removeItem(at: dir) }
         let fillers = (0..<460).map { IndexedItem(path: String(format: "/cap/cap_%03d.txt", $0), name: String(format: "cap_%03d.txt", $0), kind: .file) }
         let target = IndexedItem(path: "/cap/cap_zzz_999_target.md", name: "cap_zzz_999_target.md", kind: .file)
+        let appFillers = (0..<420).map { IndexedItem(path: String(format: "/Applications/App%03d.app", $0), name: String(format: "App%03d.app", $0), kind: .application) }
+        let targetApp = IndexedItem(path: "/Applications/ZetaApp.app", name: "ZetaApp.app", kind: .application)
         do {
             let engine = try makeEngine(databasePath: dbPath, enableVectorSearch: false)
-            try engine.indexItemsImmediately(fillers + [target])
+            try engine.indexItemsImmediately(fillers + [target] + appFillers + [targetApp])
             engine.recordSelection(query: "cap", item: target, now: Self.baseTime)
+            engine.recordSelection(query: "zeta", item: targetApp, now: Self.baseTime + 1)
         }
         let reopened = try makeEngine(databasePath: dbPath, enableVectorSearch: false)
         reopened.trigramIndex.rebuild(items: try reopened.database.loadAllItems())
         #expect((await reopened.search("cap", limit: 10)).matches.first?.item.path == target.path)
-        #expect((await reopened.search("", limit: 10)).matches.first?.item.path == target.path)
+        #expect((await reopened.search("", limit: 10)).matches.isEmpty)
+        #expect((await reopened.search("   ", limit: 10)).matches.isEmpty)
+        #expect((await reopened.search("app:", limit: 10)).matches.first?.item.path == targetApp.path)
     }
 
-    @Test("Populated history benchmark stays <2ms for matching cal* and empty query with 5,000 selections")
+    @Test("Populated history benchmark stays <2ms for matching cal* and app: kind filter with 5,000 selections")
     func populatedHistoryBenchmark() async throws {
         let engine = try makeEngine(enableVectorSearch: false)
-        let items = (0..<10_000).map { i in
+        let items = (0..<10_000).map { i -> IndexedItem in
+            if i >= 9_500 { return IndexedItem(path: "/Applications/Tool\(i).app", name: "Tool\(i).app", kind: .application) }
             let name = i < 2_000 ? "cal_\(i).swift" : "item_\(i).swift"
             return IndexedItem(path: "/bench/\(name)", name: name, kind: .file)
         }
@@ -226,25 +232,25 @@ struct PhraseFrecencyAndAppRankingTests {
         calSamples.sort()
         let calMs = calSamples[sampleCount / 2]
 
-        var emptySamples: [Double] = []
-        emptySamples.reserveCapacity(sampleCount)
-        var emptyCount = 0
+        var appSamples: [Double] = []
+        appSamples.reserveCapacity(sampleCount)
+        var appCount = 0
         for _ in 0..<sampleCount {
             let start = clock.now
-            emptyCount = (await engine.search("", limit: 25)).matches.count
+            appCount = (await engine.search("app:", limit: 25)).matches.count
             let dur = start.duration(to: clock.now)
-            emptySamples.append(Double(dur.components.seconds) * 1_000.0 + Double(dur.components.attoseconds) / 1e15)
+            appSamples.append(Double(dur.components.seconds) * 1_000.0 + Double(dur.components.attoseconds) / 1e15)
         }
-        emptySamples.sort()
-        let emptyMs = emptySamples[sampleCount / 2]
+        appSamples.sort()
+        let appMs = appSamples[sampleCount / 2]
 
-        #expect(calCount == 25 && emptyCount == 25)
-        print(String(format: "BENCH_POPULATED_CAL_MS=%.3f (max=%.3f) BENCH_POPULATED_EMPTY_MS=%.3f (max=%.3f)", calMs, calSamples[sampleCount - 1], emptyMs, emptySamples[sampleCount - 1]))
+        #expect(calCount == 25 && appCount == 25)
+        print(String(format: "BENCH_POPULATED_CAL_MS=%.3f (max=%.3f) BENCH_POPULATED_APP_MS=%.3f (max=%.3f)", calMs, calSamples[sampleCount - 1], appMs, appSamples[sampleCount - 1]))
         #if DEBUG
         let maxLatencyMs = 40.0
         #else
         let maxLatencyMs = ProcessInfo.processInfo.environment["CI"] != nil ? 5.0 : 2.0
         #endif
-        #expect(calMs < maxLatencyMs && emptyMs < maxLatencyMs)
+        #expect(calMs < maxLatencyMs && appMs < maxLatencyMs)
     }
 }

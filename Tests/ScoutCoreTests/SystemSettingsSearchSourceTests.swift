@@ -36,7 +36,7 @@ struct SystemSettingsSearchSourceTests {
 
     // MARK: - H5: Empty-query and multi-source tie-break ordering
 
-    @Test("H5: empty query with enableSystemSettings preserves app-first ordering")
+    @Test("H5: empty query returns nothing and app: with enableSystemSettings preserves app-first ordering")
     func emptyQueryPreservesAppFirstOrdering() async throws {
         let items = [
             IndexedItem(path: "/Users/test/Documents/174", kind: .file, modifiedAt: 100),
@@ -50,8 +50,13 @@ struct SystemSettingsSearchSourceTests {
         let disabledEngine = try Self.makeEngine(items: items, enableSystemSettings: false)
         let enabledEngine = try Self.makeEngine(items: items, enableSystemSettings: true)
 
-        let disabledOrder = (await disabledEngine.search("", limit: 10)).matches.map(\.item.name)
-        let enabledOrder = (await enabledEngine.search("", limit: 10)).matches.map(\.item.name)
+        #expect((await disabledEngine.search("", limit: 10)).matches.isEmpty)
+        #expect((await enabledEngine.search("", limit: 10)).matches.isEmpty)
+        #expect((await disabledEngine.search("   ", limit: 10)).matches.isEmpty)
+        #expect((await enabledEngine.search("   ", limit: 10)).matches.isEmpty)
+
+        let disabledOrder = (await disabledEngine.search("app:", limit: 10)).matches.map(\.item.name)
+        let enabledOrder = (await enabledEngine.search("app:", limit: 10)).matches.map(\.item.name)
 
         #expect(enabledOrder.first == "Bluetooth File Exchange.app")
         #expect(enabledOrder == disabledOrder)

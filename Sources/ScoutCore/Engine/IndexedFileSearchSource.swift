@@ -28,6 +28,9 @@ public final class IndexedFileSearchSource: SearchSource, @unchecked Sendable {
 
     public func search(query: ParsedQuery, limit: Int) async -> [SearchMatch] {
         guard limit > 0 else { return [] }
+        if query.lowercase.isEmpty && query.kindFilter == nil {
+            return []
+        }
 
         let lexicalCandidates = trigramIndex.candidates(
             for: query,

@@ -103,7 +103,6 @@ final class SearchViewModel: ObservableObject {
     private var spotlightSearchGeneration: UInt64 = 0
     private var spotlightFinalGeneration: UInt64 = 0
     private var hasStarted = false
-    private var hasSeededInitialResults = false
 
     private final class StatusSequence: @unchecked Sendable {
         private let lock = NSLock()
@@ -189,13 +188,7 @@ final class SearchViewModel: ObservableObject {
         switch activeTab {
         case .external:
             height += SearchHUDLayout.hairlineHeight + SearchHUDLayout.externalLauncherCardHeight
-        case .spotlight:
-            if !matches.isEmpty {
-                height += SearchHUDLayout.hairlineHeight + resultsListHeight
-            } else {
-                height += SearchHUDLayout.hairlineHeight + SearchHUDLayout.emptyStateHeight
-            }
-        case .scout:
+        case .scout, .spotlight:
             if !matches.isEmpty {
                 height += SearchHUDLayout.hairlineHeight + resultsListHeight
             } else if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -259,13 +252,7 @@ final class SearchViewModel: ObservableObject {
             searchTask?.cancel()
             searchTask = nil
             activeTab = .scout
-            isSearchingSpotlight = false
-            spotlightBackendStatus = .complete
-            spotlightMetadataHitCount = 0
-            selectedIndex = 0
-            matches = []
-            resultsQuery = ""
-            onSelectionChanged?(nil)
+            resetResults()
             scheduleSearch(for: query)
         } else if matches.isEmpty {
             scheduleSearch(for: query)
@@ -284,13 +271,7 @@ final class SearchViewModel: ObservableObject {
         searchTask?.cancel()
         searchTask = nil
         activeTab = tab
-        selectedIndex = 0
-        isSearchingSpotlight = false
-        spotlightBackendStatus = .complete
-        spotlightMetadataHitCount = 0
-        matches = []
-        resultsQuery = ""
-        onSelectionChanged?(nil)
+        resetResults()
 
         switch tab {
         case .external:
@@ -511,46 +492,39 @@ final class SearchViewModel: ObservableObject {
         onDesiredHeightChanged?(desiredPanelHeight)
     }
 
+    private func resetResults() {
+        isSearchingSpotlight = false
+        spotlightBackendStatus = .complete
+        spotlightMetadataHitCount = 0
+        matches = []
+        resultsQuery = ""
+        selectedIndex = 0
+        elapsedMilliseconds = 0
+        onSelectionChanged?(nil)
+    }
+
     private func scheduleSearch(for rawQuery: String) {
         spotlightSearchGeneration &+= 1
         let generation = spotlightSearchGeneration
         searchTask?.cancel()
         searchTask = nil
 
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if activeTab.isExternal || trimmed.isEmpty {
+            resetResults()
+            notifyDesiredHeight()
+            return
+        }
+
         switch activeTab {
         case .external:
-            isSearchingSpotlight = false
-            spotlightBackendStatus = .complete
-            spotlightMetadataHitCount = 0
-            matches = []
-            resultsQuery = ""
-            selectedIndex = 0
-            onSelectionChanged?(nil)
-            notifyDesiredHeight()
+            return
 
         case .spotlight:
-            let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else {
-                isSearchingSpotlight = false
-                spotlightBackendStatus = .complete
-                spotlightMetadataHitCount = 0
-                matches = []
-                resultsQuery = ""
-                selectedIndex = 0
-                elapsedMilliseconds = 0
-                onSelectionChanged?(nil)
-                notifyDesiredHeight()
-                return
-            }
-
             let parsed = ParsedQuery(rawQuery)
+            resetResults()
             isSearchingSpotlight = true
             spotlightBackendStatus = parsed.kindFilter == .systemSetting ? .skipped : .complete
-            spotlightMetadataHitCount = 0
-            matches = []
-            resultsQuery = ""
-            selectedIndex = 0
-            onSelectionChanged?(nil)
             notifyDesiredHeight()
 
             let spotlightSource = self.spotlightSource
@@ -636,9 +610,6 @@ final class SearchViewModel: ObservableObject {
                 self.elapsedMilliseconds = response.elapsedMilliseconds
                 self.totalIndexed = response.totalIndexed
                 self.vectorIndexed = response.vectorIndexed
-                if !response.matches.isEmpty {
-                    self.hasSeededInitialResults = true
-                }
                 self.onSelectionChanged?(self.selectedURL)
                 self.notifyDesiredHeight()
             }
@@ -654,29 +625,20 @@ final class SearchViewModel: ObservableObject {
         let previousBanner = activeBanner
         indexStatus = status
 
-        var indexedNow = totalIndexed
         switch status {
         case let .idle(totalItems, vectorItems):
             totalIndexed = totalItems
             vectorIndexed = vectorItems
-            indexedNow = totalItems
         case let .crawling(discovered):
             totalIndexed = discovered
-            indexedNow = discovered
         case let .embedding(completed, _):
             vectorIndexed = max(vectorIndexed, completed)
         case let .watching(totalItems, vectorItems, inaccessible):
             totalIndexed = totalItems
             vectorIndexed = vectorItems
             inaccessibleRoots = inaccessible
-            indexedNow = totalItems
         case .failed:
             break
-        }
-
-        if activeTab == .scout && !hasSeededInitialResults && indexedNow > 0 && matches.isEmpty && query.isEmpty {
-            hasSeededInitialResults = true
-            scheduleSearch(for: "")
         }
 
         if activeBanner != previousBanner {

@@ -20,10 +20,11 @@ struct SearchHUDView: View {
                 hairline
                 externalLauncherCard(launcher)
             case .spotlight:
-                hairline
                 if !viewModel.matches.isEmpty {
+                    hairline
                     resultsList
-                } else {
+                } else if !trimmedQuery.isEmpty {
+                    hairline
                     spotlightStatusView
                 }
             case .scout:
@@ -313,9 +314,6 @@ struct SearchHUDView: View {
                 return viewModel.spotlightBackendStatus == .skipped
                     ? "Searching System Settings…"
                     : "Searching macOS Spotlight…"
-            }
-            if trimmedQuery.isEmpty {
-                return "Type to search macOS Spotlight index (files, contents, Mail)"
             }
             switch viewModel.spotlightBackendStatus {
             case .unavailable, .partialUnavailable:

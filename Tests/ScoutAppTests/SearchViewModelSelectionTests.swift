@@ -75,4 +75,83 @@ struct SearchViewModelSelectionTests {
         #expect(openedURLs.map(\.absoluteString) == [btURL])
         #expect((try settingsEngine.database.loadFrecencySignals(queryPrefix: "blu"))[btURL] == nil)
     }
+
+    @MainActor
+    @Test("Empty and whitespace queries show no results and collapse panel height across Scout and Spotlight while preserving app:")
+    func emptyQueryHidesResultsAndCollapsesHeight() async throws {
+        let engine = try SearchEngine(
+            config: SearchConfig(
+                roots: [],
+                excludedDirectoryNames: [],
+                excludedPathPrefixes: [],
+                databasePath: ":memory:",
+                maxDepth: 1,
+                maxIndexedItems: 100,
+                enableVectorSearch: false,
+                enableSystemSettings: false
+            )
+        )
+        let calc = IndexedItem(path: "/System/Applications/Calculator.app", name: "Calculator.app", kind: .application)
+        let alpha = IndexedItem(path: "/docs/alpha.md", name: "alpha.md", kind: .file)
+        try engine.indexItemsImmediately([calc, alpha])
+        engine.recordSelection(query: "alpha", item: alpha)
+
+        let vm = SearchViewModel(
+            engine: engine,
+            hotkeyCoordinator: ScoutHotkeyCoordinator(registrar: StubRegistrar(), store: StubStore(), preferences: StubPrefs()),
+            openURL: { _ in true },
+            revealURLs: { _ in },
+            copyText: { _ in }
+        )
+        let compactHeight = SearchHUDLayout.searchBarHeight
+            + SearchHUDLayout.hairlineHeight
+            + SearchHUDLayout.footerHeight
+        vm.dismissedSpotlightBanner = true
+
+        #expect(vm.activeBanner == nil)
+        #expect(vm.matches.isEmpty)
+        #expect(vm.resultsQuery == "")
+        #expect(vm.desiredPanelHeight == compactHeight)
+
+        vm.prepareForShow()
+        try await Task.sleep(nanoseconds: 20_000_000)
+        #expect(vm.matches.isEmpty)
+        #expect(vm.resultsQuery == "")
+        #expect(vm.desiredPanelHeight == compactHeight)
+
+        // Spotlight tab collapses with empty and whitespace-only queries.
+        vm.selectTab(.spotlight)
+        #expect(vm.matches.isEmpty)
+        #expect(vm.resultsQuery == "")
+        #expect(vm.desiredPanelHeight == compactHeight)
+        vm.query = "   "
+        #expect(vm.matches.isEmpty)
+        #expect(vm.resultsQuery == "")
+        #expect(vm.desiredPanelHeight == compactHeight)
+
+        // Explicit kind filter browsing still works on Scout.
+        vm.selectTab(.scout)
+        vm.query = "app:"
+        for _ in 0..<50 where vm.matches.isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(vm.matches.map(\.item.path) == [calc.path])
+        #expect(vm.desiredPanelHeight > compactHeight)
+
+        // Clearing back to empty or whitespace immediately drops results and collapses height.
+        vm.clearQuery()
+        #expect(vm.matches.isEmpty)
+        #expect(vm.resultsQuery == "")
+        #expect(vm.desiredPanelHeight == compactHeight)
+
+        vm.query = "alpha"
+        for _ in 0..<50 where vm.matches.isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(vm.matches.first?.item.path == alpha.path)
+        vm.query = "   "
+        #expect(vm.matches.isEmpty)
+        #expect(vm.resultsQuery == "")
+        #expect(vm.desiredPanelHeight == compactHeight)
+    }
 }
