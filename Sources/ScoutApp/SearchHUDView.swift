@@ -313,7 +313,11 @@ struct SearchHUDView: View {
             if viewModel.isSearchingSpotlight {
                 ProgressView()
                     .controlSize(.small)
-                Text("Searching macOS Spotlight…")
+                Text(
+                    viewModel.spotlightBackendStatus == .skipped
+                        ? "Searching System Settings…"
+                        : "Searching macOS Spotlight…"
+                )
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
             } else if trimmedQuery.isEmpty {
