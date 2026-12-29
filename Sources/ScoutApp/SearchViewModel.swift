@@ -52,6 +52,8 @@ final class SearchViewModel: ObservableObject {
     @Published var activeTab: SearchTab = .scout
     @Published private(set) var availableTabs: [SearchTab] = [.scout, .spotlight]
     @Published private(set) var isSearchingSpotlight: Bool = false
+    @Published private(set) var spotlightBackendStatus: SpotlightBackendStatus = .complete
+    @Published private(set) var spotlightMetadataHitCount: Int = 0
     @Published private(set) var hotkeyState: HotkeyCoordinatorState
     @Published var inaccessibleRoots: [String] = []
     @Published var dismissedSpotlightBanner: Bool = false
@@ -98,6 +100,8 @@ final class SearchViewModel: ObservableObject {
     private var toastTask: Task<Void, Never>?
     private let statusSequence = StatusSequence()
     private var latestStatusSequence: UInt64 = 0
+    private var spotlightSearchGeneration: UInt64 = 0
+    private var spotlightFinalGeneration: UInt64 = 0
     private var hasStarted = false
     private var hasSeededInitialResults = false
 
@@ -233,6 +237,7 @@ final class SearchViewModel: ObservableObject {
     }
 
     func stop() {
+        spotlightSearchGeneration &+= 1
         searchTask?.cancel()
         searchTask = nil
         startTask?.cancel()
@@ -250,10 +255,13 @@ final class SearchViewModel: ObservableObject {
         focusRequestToken &+= 1
         let wasOnOtherTab = activeTab != .scout
         if wasOnOtherTab {
+            spotlightSearchGeneration &+= 1
             searchTask?.cancel()
             searchTask = nil
             activeTab = .scout
             isSearchingSpotlight = false
+            spotlightBackendStatus = .complete
+            spotlightMetadataHitCount = 0
             selectedIndex = 0
             matches = []
             resultsQuery = ""
@@ -272,11 +280,14 @@ final class SearchViewModel: ObservableObject {
             return
         }
 
+        spotlightSearchGeneration &+= 1
         searchTask?.cancel()
         searchTask = nil
         activeTab = tab
         selectedIndex = 0
         isSearchingSpotlight = false
+        spotlightBackendStatus = .complete
+        spotlightMetadataHitCount = 0
         matches = []
         resultsQuery = ""
         onSelectionChanged?(nil)
@@ -501,12 +512,16 @@ final class SearchViewModel: ObservableObject {
     }
 
     private func scheduleSearch(for rawQuery: String) {
+        spotlightSearchGeneration &+= 1
+        let generation = spotlightSearchGeneration
         searchTask?.cancel()
         searchTask = nil
 
         switch activeTab {
         case .external:
             isSearchingSpotlight = false
+            spotlightBackendStatus = .complete
+            spotlightMetadataHitCount = 0
             matches = []
             resultsQuery = ""
             selectedIndex = 0
@@ -517,6 +532,8 @@ final class SearchViewModel: ObservableObject {
             let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
                 isSearchingSpotlight = false
+                spotlightBackendStatus = .complete
+                spotlightMetadataHitCount = 0
                 matches = []
                 resultsQuery = ""
                 selectedIndex = 0
@@ -526,7 +543,10 @@ final class SearchViewModel: ObservableObject {
                 return
             }
 
+            let parsed = ParsedQuery(rawQuery)
             isSearchingSpotlight = true
+            spotlightBackendStatus = parsed.kindFilter == .systemSetting ? .skipped : .complete
+            spotlightMetadataHitCount = 0
             matches = []
             resultsQuery = ""
             selectedIndex = 0
@@ -540,47 +560,62 @@ final class SearchViewModel: ObservableObject {
                 guard !Task.isCancelled,
                       let self,
                       self.activeTab == .spotlight,
-                      self.query == rawQuery
+                      self.query == rawQuery,
+                      self.spotlightSearchGeneration == generation
                 else {
                     return
                 }
 
-                let clock = ContinuousClock()
-                let start = clock.now
-                let parsed = ParsedQuery(rawQuery)
-                let results: [SearchMatch]
-                if let systemSettingsSource {
-                    async let spotlightHits = spotlightSource.search(query: parsed, limit: 25)
-                    async let settingsHits = systemSettingsSource.search(query: parsed, limit: 25)
-                    let nonEmpty = [await settingsHits, await spotlightHits].filter { !$0.isEmpty }
-                    results = nonEmpty.count == 1
-                        ? HybridRanker.deduplicatePreservingOrder(nonEmpty[0], limit: 25, kindFilter: parsed.kindFilter)
-                        : HybridRanker.merge(sourceMatches: nonEmpty, limit: 25, kindFilter: parsed.kindFilter)
-                } else {
-                    results = HybridRanker.deduplicatePreservingOrder(
-                        await spotlightSource.search(query: parsed, limit: 25),
-                        limit: 25,
-                        kindFilter: parsed.kindFilter
-                    )
-                }
-                let duration = start.duration(to: clock.now)
-                let elapsedMs = Double(duration.components.seconds) * 1_000.0
-                    + Double(duration.components.attoseconds) / 1_000_000_000_000_000.0
-
-                guard !Task.isCancelled,
-                      self.activeTab == .spotlight,
-                      self.query == rawQuery
-                else {
-                    return
-                }
-
-                self.matches = results
-                self.resultsQuery = rawQuery
-                self.selectedIndex = 0
-                self.elapsedMilliseconds = elapsedMs
-                self.isSearchingSpotlight = false
-                self.onSelectionChanged?(self.selectedURL)
-                self.notifyDesiredHeight()
+                await SpotlightTabCoordinator.stream(
+                    query: parsed,
+                    limit: 25,
+                    searchSettings: {
+                        await systemSettingsSource?.search(query: parsed, limit: 25) ?? []
+                    },
+                    searchSpotlight: { onPartial in
+                        await spotlightSource.searchStreaming(
+                            query: parsed,
+                            limit: 25,
+                            onPartial: onPartial
+                        )
+                    },
+                    onUpdate: { [weak self] update in
+                        guard let self,
+                              !Task.isCancelled,
+                              self.activeTab == .spotlight,
+                              self.query == rawQuery,
+                              self.spotlightSearchGeneration == generation
+                        else {
+                            return
+                        }
+                        if !update.isFinal && self.spotlightFinalGeneration >= generation {
+                            return
+                        }
+                        let previousSelectedID = self.matches.indices.contains(self.selectedIndex)
+                            ? self.matches[self.selectedIndex].id
+                            : nil
+                        if update.isFinal {
+                            self.spotlightFinalGeneration = generation
+                        }
+                        self.matches = update.matches
+                        self.resultsQuery = rawQuery
+                        self.spotlightBackendStatus = update.status
+                        self.spotlightMetadataHitCount = update.metadataHitCount
+                        if let previousSelectedID,
+                           let idx = update.matches.firstIndex(where: { $0.id == previousSelectedID })
+                        {
+                            self.selectedIndex = idx
+                        } else {
+                            self.selectedIndex = 0
+                        }
+                        self.elapsedMilliseconds = update.elapsedMilliseconds
+                        if update.isFinal {
+                            self.isSearchingSpotlight = false
+                        }
+                        self.onSelectionChanged?(self.selectedURL)
+                        self.notifyDesiredHeight()
+                    }
+                )
             }
 
         case .scout:
