@@ -392,6 +392,23 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
 
         let prepared = FuzzyMatcher.prepare(query)
         let terms = query.lowercase.split(whereSeparator: \.isWhitespace).map(String.init)
+        let foldedQueryText = query.trimmed.folding(
+            options: [.caseInsensitive, .diacriticInsensitive],
+            locale: .current
+        )
+        let foldedPrepared: FuzzyMatcher.PreparedQuery? = foldedQueryText.isEmpty
+            ? nil
+            : FuzzyMatcher.prepare(
+                ParsedQuery(
+                    raw: foldedQueryText,
+                    trimmed: foldedQueryText,
+                    lowercase: foldedQueryText,
+                    tokens: foldedQueryText.split(whereSeparator: \.isWhitespace).map(String.init),
+                    trigrams: [],
+                    charMask: PathTokenizer.charMask(for: foldedQueryText),
+                    kindFilter: query.kindFilter
+                )
+            )
         let isMultiWord = terms.count > 1
         var matches: [SearchMatch] = []
         matches.reserveCapacity(min(candidates.count, max(limit * 4, 64)))
@@ -479,21 +496,34 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
                     baseLexical = fuzzy.score
                     matchedRanges = fuzzy.matchedRanges
                 } else if matchedInNameViaDiacritics {
-                    let foldedScore = diacriticFilenameScore(
-                        displayName: displayName,
-                        query: query.trimmed
-                    )
                     let queryOrNameHasDiacritics = containsDiacritics(displayName)
                         || containsDiacritics(query.trimmed)
-                    if let fuzzy, matchedInNameViaFuzzy, !queryOrNameHasDiacritics, fuzzy.score >= foldedScore {
-                        baseLexical = fuzzy.score
-                        matchedRanges = fuzzy.matchedRanges
-                    } else if let fuzzy, matchedInNameViaFuzzy, fuzzy.score > foldedScore {
+                    let foldedScore = diacriticFilenameScore(
+                        displayName: displayName,
+                        path: path,
+                        kind: candidate.kind,
+                        modifiedAt: candidate.modifiedAt,
+                        size: candidate.size,
+                        foldedPrepared: foldedPrepared,
+                        requiresFoldingPenalty: queryOrNameHasDiacritics
+                    )
+                    if let foldedScore {
+                        if let fuzzy, matchedInNameViaFuzzy, !queryOrNameHasDiacritics, fuzzy.score >= foldedScore {
+                            baseLexical = fuzzy.score
+                            matchedRanges = fuzzy.matchedRanges
+                        } else if let fuzzy, matchedInNameViaFuzzy, fuzzy.score > foldedScore {
+                            baseLexical = fuzzy.score
+                            matchedRanges = fuzzy.matchedRanges
+                        } else {
+                            baseLexical = foldedScore
+                            matchedRanges = diacriticMatchedRanges(in: displayName, terms: terms)
+                        }
+                    } else if let fuzzy, matchedInNameViaFuzzy {
                         baseLexical = fuzzy.score
                         matchedRanges = fuzzy.matchedRanges
                     } else {
-                        baseLexical = foldedScore
-                        matchedRanges = diacriticMatchedRanges(in: displayName, terms: terms)
+                        baseLexical = max(fuzzy?.score ?? 0, 320.0)
+                        matchedRanges = fuzzy?.matchedRanges ?? diacriticMatchedRanges(in: displayName, terms: terms)
                     }
                 } else if let fuzzy, matchedInNameViaFuzzy {
                     baseLexical = fuzzy.score
@@ -864,29 +894,41 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
         }
     }
 
-    private static func diacriticFilenameScore(displayName: String, query: String) -> Double {
+    private static let diacriticFoldPenalty: Double = 5.0
+
+    private static func diacriticFilenameScore(
+        displayName: String,
+        path: String,
+        kind: ItemKind,
+        modifiedAt: TimeInterval,
+        size: Int64,
+        foldedPrepared: FuzzyMatcher.PreparedQuery?,
+        requiresFoldingPenalty: Bool
+    ) -> Double? {
+        guard let foldedPrepared else { return nil }
         let foldedName = displayName.folding(
             options: [.caseInsensitive, .diacriticInsensitive],
             locale: .current
         )
-        let foldedQuery = query.folding(
+        let foldedPath = path.folding(
             options: [.caseInsensitive, .diacriticInsensitive],
             locale: .current
         )
-        if foldedName == foldedQuery {
-            return 700.0
-        }
-        let stem = (displayName as NSString).deletingPathExtension.folding(
-            options: [.caseInsensitive, .diacriticInsensitive],
-            locale: .current
+        let foldedItem = IndexedItem(
+            id: 0,
+            path: foldedPath,
+            name: foldedName,
+            kind: kind,
+            modifiedAt: modifiedAt,
+            size: size
         )
-        if stem == foldedQuery {
-            return 660.0
+        guard let result = FuzzyMatcher.score(prepared: foldedPrepared, item: foldedItem),
+              !result.matchedRanges.isEmpty
+        else {
+            return nil
         }
-        if foldedName.hasPrefix(foldedQuery) {
-            return 580.0
-        }
-        return 400.0
+        let penalty = requiresFoldingPenalty ? diacriticFoldPenalty : 0.0
+        return max(result.score - penalty, 320.0)
     }
 
     private static func diacriticMatchedRanges(in displayName: String, terms: [String]) -> [MatchedRange] {
@@ -1152,6 +1194,7 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
         private var trailingProgressWorkItem: DispatchWorkItem?
         private var pendingProgressThreshold: Int?
         private var isProgressScanActive = false
+        private var progressEpoch: UInt64 = 0
 
         init(
             query: ParsedQuery,
@@ -1282,6 +1325,7 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
             now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
         ) {
             guard !isCancelledOrFinished(), let activeQuery = metadataQuery else { return }
+            progressEpoch &+= 1
             let elapsed = now - startTime
             guard elapsed >= NSMetadataSpotlightBackend.earlyCompletionMinElapsedSeconds else {
                 pendingProgressThreshold = max(pendingProgressThreshold ?? 0, earlyAcceptedThreshold)
@@ -1359,9 +1403,24 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
                 activeQuery: activeQuery,
                 startIndex: 0,
                 seenPaths: [],
+                acceptedIndices: [],
                 acceptedCount: 0,
-                earlyAcceptedThreshold: earlyAcceptedThreshold
+                earlyAcceptedThreshold: earlyAcceptedThreshold,
+                scanEpoch: progressEpoch,
+                lastObservedCount: 0,
+                restartsRemaining: 2
             )
+        }
+
+        @MainActor
+        private func schedulePendingProgressCheckIfNeeded() {
+            guard pendingProgressThreshold != nil else { return }
+            let remaining = max(
+                0.001,
+                NSMetadataSpotlightBackend.progressThrottleSeconds
+                    - max(0, CFAbsoluteTimeGetCurrent() - lastProgressCheckTime)
+            )
+            scheduleTrailingProgressCheckOnMainActor(delay: remaining)
         }
 
         @MainActor
@@ -1369,8 +1428,12 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
             activeQuery: NSMetadataQuery,
             startIndex: Int,
             seenPaths: Set<String>,
+            acceptedIndices: [Int],
             acceptedCount: Int,
-            earlyAcceptedThreshold: Int
+            earlyAcceptedThreshold: Int,
+            scanEpoch: UInt64,
+            lastObservedCount: Int,
+            restartsRemaining: Int
         ) {
             guard !isCancelledOrFinished(), metadataQuery === activeQuery else {
                 isProgressScanActive = false
@@ -1380,15 +1443,43 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
             activeQuery.disableUpdates()
             let count = activeQuery.resultCount
             let upperBound = min(count, NSMetadataSpotlightBackend.maxRawScanLimit)
-            let chunkEnd = min(upperBound, startIndex + NSMetadataSpotlightBackend.mainActorScanChunkSize)
-            let pathKey = kMDItemPath as String
+
+            var effectiveStart = startIndex
             var seen = seenPaths
+            var indices = acceptedIndices
             var accepted = acceptedCount
+            var effectiveEpoch = scanEpoch
+            var remainingRestarts = restartsRemaining
+
+            if effectiveStart > 0 && (scanEpoch != progressEpoch || count < lastObservedCount) {
+                guard remainingRestarts > 0 else {
+                    activeQuery.enableUpdates()
+                    isProgressScanActive = false
+                    schedulePendingProgressCheckIfNeeded()
+                    return
+                }
+                remainingRestarts -= 1
+                effectiveStart = 0
+                seen = []
+                indices = []
+                accepted = 0
+                effectiveEpoch = progressEpoch
+            }
+
+            let chunkEnd = min(upperBound, effectiveStart + NSMetadataSpotlightBackend.mainActorScanChunkSize)
+            guard effectiveStart < chunkEnd else {
+                activeQuery.enableUpdates()
+                isProgressScanActive = false
+                schedulePendingProgressCheckIfNeeded()
+                return
+            }
+
+            let pathKey = kMDItemPath as String
             var wasCancelled = false
 
             // Re-evaluate a fresh filtered, deduplicated snapshot of live indices because
             // NSMetadataQuery permits removals and re-ordered insertions during gathering.
-            for index in startIndex..<chunkEnd {
+            for index in effectiveStart..<chunkEnd {
                 if isCancelledOrFinished() {
                     wasCancelled = true
                     break
@@ -1401,6 +1492,7 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
                     continue
                 }
                 if seen.insert(path).inserted {
+                    indices.append(index)
                     accepted += 1
                     if accepted >= earlyAcceptedThreshold {
                         break
@@ -1416,13 +1508,72 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
             }
 
             if accepted >= earlyAcceptedThreshold {
-                isProgressScanActive = false
+                var snapshotConfirmed = true
+                if effectiveStart > 0 {
+                    // Multi-chunk scans crossed enableUpdates(); verify accepted indices still
+                    // hold distinct non-noise hits in the current frozen snapshot before stopping.
+                    let currentCount = activeQuery.resultCount
+                    var verifiedSeen: Set<String> = []
+                    verifiedSeen.reserveCapacity(indices.count)
+                    for idx in indices {
+                        if isCancelledOrFinished() {
+                            wasCancelled = true
+                            break
+                        }
+                        guard idx < currentCount,
+                              let mdItem = activeQuery.result(at: idx) as? NSMetadataItem,
+                              let path = mdItem.value(forAttribute: pathKey) as? String,
+                              !path.isEmpty,
+                              !NSMetadataSpotlightBackend.isNoisePath(path, homeDirectory: homeDirectory)
+                        else {
+                            continue
+                        }
+                        verifiedSeen.insert(path)
+                    }
+                    if wasCancelled || isCancelledOrFinished() {
+                        isProgressScanActive = false
+                        activeQuery.enableUpdates()
+                        _ = detachAndStopOnMainActor()
+                        return
+                    }
+                    snapshotConfirmed = verifiedSeen.count >= earlyAcceptedThreshold
+                        && effectiveEpoch == progressEpoch
+                }
+
+                if snapshotConfirmed {
+                    isProgressScanActive = false
+                    activeQuery.enableUpdates()
+                    completeOnMainActor(
+                        status: .complete,
+                        collectResults: true,
+                        earlyStopThreshold: earlyAcceptedThreshold
+                    )
+                    return
+                }
+
                 activeQuery.enableUpdates()
-                completeOnMainActor(
-                    status: .complete,
-                    collectResults: true,
-                    earlyStopThreshold: earlyAcceptedThreshold
-                )
+                if remainingRestarts > 0 {
+                    let nextEpoch = progressEpoch
+                    let nextRestarts = remainingRestarts - 1
+                    DispatchQueue.main.async { [weak self] in
+                        Task { @MainActor [weak self] in
+                            self?.runProgressScanChunkOnMainActor(
+                                activeQuery: activeQuery,
+                                startIndex: 0,
+                                seenPaths: [],
+                                acceptedIndices: [],
+                                acceptedCount: 0,
+                                earlyAcceptedThreshold: earlyAcceptedThreshold,
+                                scanEpoch: nextEpoch,
+                                lastObservedCount: 0,
+                                restartsRemaining: nextRestarts
+                            )
+                        }
+                    }
+                    return
+                }
+                isProgressScanActive = false
+                schedulePendingProgressCheckIfNeeded()
                 return
             }
 
@@ -1430,15 +1581,23 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
 
             if chunkEnd < upperBound {
                 let updatedSeen = seen
+                let updatedIndices = indices
                 let updatedAccepted = accepted
+                let updatedEpoch = effectiveEpoch
+                let updatedCount = count
+                let updatedRestarts = remainingRestarts
                 DispatchQueue.main.async { [weak self] in
                     Task { @MainActor [weak self] in
                         self?.runProgressScanChunkOnMainActor(
                             activeQuery: activeQuery,
                             startIndex: chunkEnd,
                             seenPaths: updatedSeen,
+                            acceptedIndices: updatedIndices,
                             acceptedCount: updatedAccepted,
-                            earlyAcceptedThreshold: earlyAcceptedThreshold
+                            earlyAcceptedThreshold: earlyAcceptedThreshold,
+                            scanEpoch: updatedEpoch,
+                            lastObservedCount: updatedCount,
+                            restartsRemaining: updatedRestarts
                         )
                     }
                 }
@@ -1446,14 +1605,7 @@ public final class NSMetadataSpotlightBackend: SpotlightMetadataBackend, @unchec
             }
 
             isProgressScanActive = false
-            if pendingProgressThreshold != nil {
-                let remaining = max(
-                    0.001,
-                    NSMetadataSpotlightBackend.progressThrottleSeconds
-                        - max(0, CFAbsoluteTimeGetCurrent() - lastProgressCheckTime)
-                )
-                scheduleTrailingProgressCheckOnMainActor(delay: remaining)
-            }
+            schedulePendingProgressCheckIfNeeded()
         }
 
         func cancel() {
@@ -1900,10 +2052,28 @@ public struct SpotlightStreamUpdate: Sendable {
 }
 
 public enum SpotlightTabCoordinator {
+    private final class CancellationFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
+        }
+    }
+
     @MainActor
     private final class StreamState {
         private let query: ParsedQuery
         private let limit: Int
+        private let cancellation: CancellationFlag
         private let clock = ContinuousClock()
         private let start: ContinuousClock.Instant
         private let onUpdate: @MainActor (SpotlightStreamUpdate) -> Void
@@ -1918,10 +2088,12 @@ public enum SpotlightTabCoordinator {
         init(
             query: ParsedQuery,
             limit: Int,
+            cancellation: CancellationFlag,
             onUpdate: @escaping @MainActor (SpotlightStreamUpdate) -> Void
         ) {
             self.query = query
             self.limit = limit
+            self.cancellation = cancellation
             self.start = clock.now
             self.onUpdate = onUpdate
             self.latestSpotlight = SpotlightSearchResponse(
@@ -1937,11 +2109,8 @@ public enum SpotlightTabCoordinator {
         }
 
         func emit(isFinal: Bool) {
-            guard !Task.isCancelled, !spotlightCancelled, !hasEmittedFinal else {
+            guard !cancellation.isCancelled, !Task.isCancelled, !spotlightCancelled, !hasEmittedFinal else {
                 return
-            }
-            if isFinal {
-                hasEmittedFinal = true
             }
             let merged = HybridRanker.merge(
                 sourceMatches: [latestSettings, latestSpotlight.matches],
@@ -1950,6 +2119,12 @@ public enum SpotlightTabCoordinator {
             )
             if !isFinal && merged.isEmpty {
                 return
+            }
+            guard !cancellation.isCancelled, !Task.isCancelled, !spotlightCancelled, !hasEmittedFinal else {
+                return
+            }
+            if isFinal {
+                hasEmittedFinal = true
             }
             onUpdate(
                 SpotlightStreamUpdate(
@@ -1973,7 +2148,8 @@ public enum SpotlightTabCoordinator {
         ) async -> SpotlightSearchResponse,
         onUpdate: @escaping @MainActor (SpotlightStreamUpdate) -> Void
     ) async {
-        let state = StreamState(query: query, limit: limit, onUpdate: onUpdate)
+        let cancellation = CancellationFlag()
+        let state = StreamState(query: query, limit: limit, cancellation: cancellation, onUpdate: onUpdate)
 
         let settingsTask = Task {
             await searchSettings()
@@ -1981,8 +2157,10 @@ public enum SpotlightTabCoordinator {
 
         let spotlightTask = Task {
             await searchSpotlight { partial in
+                guard !cancellation.isCancelled, partial.status != .cancelled else { return }
                 Task { @MainActor in
-                    guard !Task.isCancelled,
+                    guard !cancellation.isCancelled,
+                          !Task.isCancelled,
                           !state.spotlightDone,
                           !state.spotlightCancelled,
                           partial.status != .cancelled
@@ -1997,7 +2175,7 @@ public enum SpotlightTabCoordinator {
 
         let settingsDoneTask = Task { @MainActor in
             let settingsMatches = await settingsTask.value
-            guard !Task.isCancelled, !state.spotlightCancelled else { return }
+            guard !cancellation.isCancelled, !Task.isCancelled, !state.spotlightCancelled else { return }
             state.latestSettings = settingsMatches
             state.settingsResolved = true
             if state.spotlightDone {
@@ -2007,33 +2185,35 @@ public enum SpotlightTabCoordinator {
             }
         }
 
-        let finalSpotlight = await withTaskCancellationHandler {
-            await spotlightTask.value
+        await withTaskCancellationHandler {
+            let finalSpotlight = await spotlightTask.value
+
+            guard !cancellation.isCancelled, !Task.isCancelled, finalSpotlight.status != .cancelled else {
+                cancellation.cancel()
+                state.spotlightCancelled = true
+                settingsTask.cancel()
+                settingsDoneTask.cancel()
+                return
+            }
+
+            state.latestSpotlight = finalSpotlight
+            state.spotlightDone = true
+
+            if state.settingsResolved {
+                state.emit(isFinal: true)
+            } else {
+                state.emit(isFinal: false)
+                await settingsDoneTask.value
+                guard !cancellation.isCancelled, !Task.isCancelled, !state.spotlightCancelled else { return }
+                if !state.hasEmittedFinal {
+                    state.emit(isFinal: true)
+                }
+            }
         } onCancel: {
+            cancellation.cancel()
             settingsTask.cancel()
             spotlightTask.cancel()
             settingsDoneTask.cancel()
-        }
-
-        guard !Task.isCancelled, finalSpotlight.status != .cancelled else {
-            state.spotlightCancelled = true
-            settingsTask.cancel()
-            settingsDoneTask.cancel()
-            return
-        }
-
-        state.latestSpotlight = finalSpotlight
-        state.spotlightDone = true
-
-        if state.settingsResolved {
-            state.emit(isFinal: true)
-        } else {
-            state.emit(isFinal: false)
-            await settingsDoneTask.value
-            guard !Task.isCancelled, !state.spotlightCancelled else { return }
-            if !state.hasEmittedFinal {
-                state.emit(isFinal: true)
-            }
         }
     }
 }

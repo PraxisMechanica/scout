@@ -337,7 +337,7 @@ struct SearchHUDView: View {
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
             } else if viewModel.spotlightBackendStatus == .partialLimit {
-                Text("Spotlight reached scan limit — press ⌘⇧F to search in Finder")
+                Text("Spotlight returned incomplete results — try a more specific query")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
             } else if viewModel.spotlightBackendStatus == .skipped {
