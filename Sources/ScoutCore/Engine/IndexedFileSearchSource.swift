@@ -73,6 +73,16 @@ public final class IndexedFileSearchSource: SearchSource, @unchecked Sendable {
         if enableVectorSearch && vectorIndex.count > 0,
            let queryVector = embedder.embed(text: query.trimmed)
         {
+            let isHybridWordEmbedder = embedder.dimension == HybridWordEmbedder.totalDim
+                && (embedder is HybridWordEmbedder || embedder.modelID.hasPrefix("hybrid-nlword-"))
+            let queryHasSemanticBlock = isHybridWordEmbedder
+                ? HybridWordEmbedder.hasSemanticSignal(in: queryVector)
+                : true
+            let oovSemanticThreshold = max(weights.semanticThreshold, 0.62)
+            let effectiveSemanticThreshold = queryHasSemanticBlock
+                ? weights.semanticThreshold
+                : oovSemanticThreshold
+
             let minSimilarity = min(weights.semanticThreshold, 0.25)
             let hits = vectorIndex.search(
                 queryVector: queryVector,
@@ -92,7 +102,18 @@ public final class IndexedFileSearchSource: SearchSource, @unchecked Sendable {
                         existing.semantic = hit.similarity
                     }
                     merged[item.path] = existing
-                } else if hit.similarity >= weights.semanticThreshold {
+                } else if hit.similarity >= effectiveSemanticThreshold {
+                    if isHybridWordEmbedder {
+                        if queryHasSemanticBlock {
+                            guard Self.hasAlphabeticWordToken(item.name, minLength: 3) else {
+                                continue
+                            }
+                        } else {
+                            guard Self.sharesCharacterNgram(query: query.lowercase, name: item.lowercaseName) else {
+                                continue
+                            }
+                        }
+                    }
                     merged[item.path] = (item: item, lexical: nil, semantic: hit.similarity)
                 }
             }
@@ -116,5 +137,58 @@ public final class IndexedFileSearchSource: SearchSource, @unchecked Sendable {
             limit: limit,
             weights: weights
         )
+    }
+
+    private static func hasAlphabeticWordToken(_ text: String, minLength: Int) -> Bool {
+        var run = 0
+        for scalar in text.unicodeScalars {
+            if scalar.properties.isAlphabetic {
+                run += 1
+                if run >= minLength {
+                    return true
+                }
+            } else {
+                run = 0
+            }
+        }
+        return false
+    }
+
+    private static func sharesCharacterNgram(query: String, name: String) -> Bool {
+        let terms = query.split(whereSeparator: \.isWhitespace)
+        guard !terms.isEmpty else { return false }
+
+        let nameBytes = Array(name.utf8)
+        guard nameBytes.count >= 2 else { return false }
+
+        let nameTrigrams = nameBytes.count >= 3 ? Set(PathTokenizer.trigrams(for: name)) : []
+
+        @inline(__always)
+        func foldASCII(_ byte: UInt8) -> UInt8 {
+            (byte >= 0x41 && byte <= 0x5A) ? (byte | 0x20) : byte
+        }
+
+        for rawTerm in terms {
+            let term = String(rawTerm)
+            let termBytes = Array(term.utf8)
+            if termBytes.count >= 3 {
+                guard !nameTrigrams.isEmpty else { continue }
+                for gram in PathTokenizer.trigrams(for: term) {
+                    if nameTrigrams.contains(gram) {
+                        return true
+                    }
+                }
+            } else if termBytes.count == 2 {
+                let g0 = foldASCII(termBytes[0])
+                let g1 = foldASCII(termBytes[1])
+                for i in 0...(nameBytes.count - 2) {
+                    if foldASCII(nameBytes[i]) == g0 && foldASCII(nameBytes[i + 1]) == g1 {
+                        return true
+                    }
+                }
+            }
+        }
+
+        return false
     }
 }
