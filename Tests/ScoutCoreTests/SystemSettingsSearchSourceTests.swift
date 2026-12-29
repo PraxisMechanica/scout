@@ -4,6 +4,8 @@ import Testing
 
 @Suite("System Settings Panes Search & Ranking")
 struct SystemSettingsSearchSourceTests {
+    private static let liveCatalog = MacOSSystemSettingsCatalog(isPortableMac: true, preferredLanguages: ["en"])
+
     private static func makeEngine(
         items: [IndexedItem] = [],
         enableSystemSettings: Bool = true,
@@ -21,14 +23,15 @@ struct SystemSettingsSearchSourceTests {
             skipHiddenDirectories: true,
             enableSystemSettings: enableSystemSettings
         )
-        let engine = try SearchEngine(
-            config: config,
-            systemSettingsCatalog: catalog
-        )
+        let engine = try SearchEngine(config: config, systemSettingsCatalog: catalog)
         if !items.isEmpty {
             try engine.indexItemsImmediately(items, embedSynchronously: enableVectorSearch)
         }
         return engine
+    }
+
+    private static func top(_ engine: SearchEngine, _ query: String, limit: Int = 10) async throws -> SearchMatch {
+        try #require((await engine.search(query, limit: limit)).matches.first)
     }
 
     // MARK: - H5: Empty-query and multi-source tie-break ordering
@@ -36,18 +39,13 @@ struct SystemSettingsSearchSourceTests {
     @Test("H5: empty query with enableSystemSettings preserves app-first ordering")
     func emptyQueryPreservesAppFirstOrdering() async throws {
         let items = [
-            IndexedItem(path: "/Users/test/Documents/174", name: "174", kind: .file, modifiedAt: 100),
-            IndexedItem(path: "/Users/test/Documents/17431", name: "17431", kind: .file, modifiedAt: 100),
-            IndexedItem(path: "/Users/test/Code/auth_minimax.py", name: "auth_minimax.py", kind: .file, modifiedAt: 100),
-            IndexedItem(path: "/Users/test/Code/kubernetes_deploy.yaml", name: "kubernetes_deploy.yaml", kind: .file, modifiedAt: 100),
-            IndexedItem(path: "/Users/test/Docs/Q4_Budget_2025.xlsx", name: "Q4_Budget_2025.xlsx", kind: .file, modifiedAt: 100),
-            IndexedItem(path: "/Users/test/Code/src", name: "src", kind: .folder, modifiedAt: 100),
-            IndexedItem(
-                path: "/System/Applications/Utilities/Bluetooth File Exchange.app",
-                name: "Bluetooth File Exchange.app",
-                kind: .application,
-                modifiedAt: 50
-            ),
+            IndexedItem(path: "/Users/test/Documents/174", kind: .file, modifiedAt: 100),
+            IndexedItem(path: "/Users/test/Documents/17431", kind: .file, modifiedAt: 100),
+            IndexedItem(path: "/Users/test/Code/auth_minimax.py", kind: .file, modifiedAt: 100),
+            IndexedItem(path: "/Users/test/Code/kubernetes_deploy.yaml", kind: .file, modifiedAt: 100),
+            IndexedItem(path: "/Users/test/Docs/Q4_Budget_2025.xlsx", kind: .file, modifiedAt: 100),
+            IndexedItem(path: "/Users/test/Code/src", kind: .folder, modifiedAt: 100),
+            IndexedItem(path: "/System/Applications/Utilities/Bluetooth File Exchange.app", kind: .application, modifiedAt: 50),
         ]
         let disabledEngine = try Self.makeEngine(items: items, enableSystemSettings: false)
         let enabledEngine = try Self.makeEngine(items: items, enableSystemSettings: true)
@@ -63,36 +61,18 @@ struct SystemSettingsSearchSourceTests {
     func hybridRankerMergePreservesTieBreakers() {
         let olderShort = SearchMatch(
             id: "/Users/test/z.pdf",
-            item: IndexedItem(id: 1, path: "/Users/test/z.pdf", name: "z.pdf", kind: .file, modifiedAt: 100),
-            score: 500,
-            lexicalScore: 500,
-            matchSource: .filename
+            item: IndexedItem(id: 1, path: "/Users/test/z.pdf", kind: .file, modifiedAt: 100),
+            score: 500, lexicalScore: 500, matchSource: .filename
         )
         let newerLong = SearchMatch(
             id: "/Users/test/review-of-accounts.pdf",
-            item: IndexedItem(
-                id: 2,
-                path: "/Users/test/review-of-accounts.pdf",
-                name: "review-of-accounts.pdf",
-                kind: .file,
-                modifiedAt: 900
-            ),
-            score: 500,
-            lexicalScore: 500,
-            matchSource: .filename
+            item: IndexedItem(id: 2, path: "/Users/test/review-of-accounts.pdf", kind: .file, modifiedAt: 900),
+            score: 500, lexicalScore: 500, matchSource: .filename
         )
         let appSameScore = SearchMatch(
             id: "/Applications/AlphaLauncher.app",
-            item: IndexedItem(
-                id: 3,
-                path: "/Applications/AlphaLauncher.app",
-                name: "AlphaLauncher.app",
-                kind: .application,
-                modifiedAt: 50
-            ),
-            score: 500,
-            lexicalScore: 500,
-            matchSource: .application
+            item: IndexedItem(id: 3, path: "/Applications/AlphaLauncher.app", kind: .application, modifiedAt: 50),
+            score: 500, lexicalScore: 500, matchSource: .application
         )
 
         let merged = HybridRanker.merge(sourceMatches: [[olderShort], [newerLong], [appSameScore]], limit: 10)
@@ -107,15 +87,8 @@ struct SystemSettingsSearchSourceTests {
 
     @Test("H6/M5 live catalog: privacy ranks Privacy & Security #1, real file #2, and caps incidental boosts even after 7 Spotlight selections")
     func liveCatalogPrivacyRanksFileAboveIncidentalPanes() async throws {
-        let liveCatalog = MacOSSystemSettingsCatalog(isPortableMac: true, preferredLanguages: ["en"])
-        let items = [
-            IndexedItem(
-                path: "/Users/test/Documents/privacy-and-operational-controls.md",
-                name: "privacy-and-operational-controls.md",
-                kind: .file
-            ),
-        ]
-        let engine = try Self.makeEngine(items: items, enableVectorSearch: true, catalog: liveCatalog)
+        let items = [IndexedItem(path: "/Users/test/Documents/privacy-and-operational-controls.md", kind: .file)]
+        let engine = try Self.makeEngine(items: items, enableVectorSearch: true, catalog: Self.liveCatalog)
 
         let response = await engine.search("privacy", limit: 30)
         let names = response.matches.map(\.item.name)
@@ -196,20 +169,11 @@ struct SystemSettingsSearchSourceTests {
 
     @Test("H6 live catalog: security beats competing SECURITY.md and security_policy.pdf with vectors enabled")
     func liveCatalogSecurityBeatsCompetingFiles() async throws {
-        let liveCatalog = MacOSSystemSettingsCatalog(isPortableMac: true, preferredLanguages: ["en"])
         let items = [
-            IndexedItem(
-                path: "/Users/test/Code/repo/SECURITY.md",
-                name: "SECURITY.md",
-                kind: .file
-            ),
-            IndexedItem(
-                path: "/Users/test/Documents/security_policy.pdf",
-                name: "security_policy.pdf",
-                kind: .file
-            ),
+            IndexedItem(path: "/Users/test/Code/repo/SECURITY.md", kind: .file),
+            IndexedItem(path: "/Users/test/Documents/security_policy.pdf", kind: .file),
         ]
-        let engine = try Self.makeEngine(items: items, enableVectorSearch: true, catalog: liveCatalog)
+        let engine = try Self.makeEngine(items: items, enableVectorSearch: true, catalog: Self.liveCatalog)
 
         let response = await engine.search("security", limit: 15)
         let top = try #require(response.matches.first)
@@ -224,46 +188,21 @@ struct SystemSettingsSearchSourceTests {
 
     @Test("H6 live catalog: dark, bluetooth, and cal rank the right primary destination #1")
     func liveCatalogCoreQueriesRankCorrectly() async throws {
-        let liveCatalog = MacOSSystemSettingsCatalog(isPortableMac: true, preferredLanguages: ["en"])
         let items = [
-            IndexedItem(
-                path: "/System/Applications/Utilities/Bluetooth File Exchange.app",
-                name: "Bluetooth File Exchange.app",
-                kind: .application
-            ),
-            IndexedItem(
-                path: "/System/Applications/Calculator.app",
-                name: "Calculator.app",
-                kind: .application
-            ),
-            IndexedItem(
-                path: "/System/Applications/Calendar.app",
-                name: "Calendar.app",
-                kind: .application
-            ),
-            IndexedItem(
-                path: "/Applications/Microsoft Word.app",
-                name: "Microsoft Word.app",
-                kind: .application
-            ),
-            IndexedItem(
-                path: "/Users/test/Documents/mic_notes.txt",
-                name: "mic_notes.txt",
-                kind: .file
-            ),
-            IndexedItem(
-                path: "/Applications/CameraApp.app",
-                name: "CameraApp.app",
-                kind: .application
-            ),
+            IndexedItem(path: "/System/Applications/Utilities/Bluetooth File Exchange.app", kind: .application),
+            IndexedItem(path: "/System/Applications/Calculator.app", kind: .application),
+            IndexedItem(path: "/System/Applications/Calendar.app", kind: .application),
+            IndexedItem(path: "/Applications/Microsoft Word.app", kind: .application),
+            IndexedItem(path: "/Users/test/Documents/mic_notes.txt", kind: .file),
+            IndexedItem(path: "/Applications/CameraApp.app", kind: .application),
         ]
-        let engine = try Self.makeEngine(items: items, enableVectorSearch: true, catalog: liveCatalog)
+        let engine = try Self.makeEngine(items: items, enableVectorSearch: true, catalog: Self.liveCatalog)
 
-        let darkTop = try #require((await engine.search("dark", limit: 10)).matches.first)
+        let darkTop = try await Self.top(engine, "dark")
         #expect(darkTop.matchSource == .systemSetting)
         #expect(darkTop.item.name == "Appearance")
 
-        let bluetoothTop = try #require((await engine.search("bluetooth", limit: 10)).matches.first)
+        let bluetoothTop = try await Self.top(engine, "bluetooth")
         #expect(bluetoothTop.matchSource == .systemSetting)
         #expect(bluetoothTop.item.name == "Bluetooth")
 
@@ -286,48 +225,46 @@ struct SystemSettingsSearchSourceTests {
         let camSettingsOnly = (await engine.search("settings:cam", limit: 50)).matches
         #expect(!camSettingsOnly.contains { $0.item.name == "Classroom" })
         // Verify full queries still resolve to the right Settings panes.
-        let microphoneTop = try #require((await engine.search("settings:microphone", limit: 10)).matches.first)
-        #expect(microphoneTop.matchSource == .systemSetting)
-        let cameraTop = try #require((await engine.search("settings:camera", limit: 10)).matches.first)
+        #expect((try await Self.top(engine, "settings:microphone")).matchSource == .systemSetting)
+        let cameraTop = try await Self.top(engine, "settings:camera")
         #expect(cameraTop.item.name == "Privacy & Security")
         #expect(cameraTop.actionURL == "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")
     }
 
     @Test("M4 live catalog: sub-pane destinations resolve to exact Privacy anchors")
     func liveCatalogFullDiskAccessDeepLink() async throws {
-        let liveCatalog = MacOSSystemSettingsCatalog(isPortableMac: true, preferredLanguages: ["en"])
-        let engine = try Self.makeEngine(enableVectorSearch: true, catalog: liveCatalog)
+        let engine = try Self.makeEngine(enableVectorSearch: true, catalog: Self.liveCatalog)
 
-        let fdaTop = try #require((await engine.search("full disk access", limit: 10)).matches.first)
+        let fdaTop = try await Self.top(engine, "full disk access")
         #expect(fdaTop.matchSource == .systemSetting)
         #expect(fdaTop.item.name == "Privacy & Security")
         #expect(fdaTop.snippet == "Full Disk Access")
         #expect(fdaTop.actionURL == "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
         #expect(fdaTop.id == "setting:com.apple.settings.PrivacySecurity.extension:Privacy_AllFiles")
 
-        let screenRecTop = try #require((await engine.search("settings:privacy screen recording", limit: 10)).matches.first)
+        let screenRecTop = try await Self.top(engine, "settings:privacy screen recording")
         #expect(screenRecTop.item.name == "Privacy & Security")
         #expect(screenRecTop.actionURL == "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
         #expect(screenRecTop.id == "setting:com.apple.settings.PrivacySecurity.extension:Privacy_ScreenCapture")
 
-        let locSvcTop = try #require((await engine.search("settings:privacy location services", limit: 10)).matches.first)
+        let locSvcTop = try await Self.top(engine, "settings:privacy location services")
         #expect(locSvcTop.item.name == "Privacy & Security")
         #expect(locSvcTop.actionURL == "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices")
         #expect(locSvcTop.id == "setting:com.apple.settings.PrivacySecurity.extension:Privacy_LocationServices")
 
         // Verify equal-score alias tie-breaking picks Privacy_ScreenCapture over Privacy_RemoteDesktop.
-        let screenCapTop = try #require((await engine.search("settings:screen capture", limit: 10)).matches.first)
+        let screenCapTop = try await Self.top(engine, "settings:screen capture")
         #expect(screenCapTop.item.name == "Privacy & Security")
         #expect(screenCapTop.snippet == "Screen Recording")
         #expect(screenCapTop.actionURL == "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
         #expect(screenCapTop.id == "setting:com.apple.settings.PrivacySecurity.extension:Privacy_ScreenCapture")
 
-        let privacyScreenCapTop = try #require((await engine.search("settings:privacy screen capture", limit: 10)).matches.first)
+        let privacyScreenCapTop = try await Self.top(engine, "settings:privacy screen capture")
         #expect(privacyScreenCapTop.actionURL == "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
         #expect(privacyScreenCapTop.id == "setting:com.apple.settings.PrivacySecurity.extension:Privacy_ScreenCapture")
 
         // Confirm the native English Privacy_AllFiles .searchTerms entry is loaded alongside the curated alias.
-        let privacyPane = try #require(liveCatalog.loadPanes().first {
+        let privacyPane = try #require(Self.liveCatalog.loadPanes().first {
             $0.bundleID == "com.apple.settings.PrivacySecurity.extension"
         })
         let hasNativeFDA = privacyPane.subPanes.contains { sub in
@@ -340,43 +277,37 @@ struct SystemSettingsSearchSourceTests {
 
     @Test("M5: sub-pane selection history is isolated by match.id and parses array legacyBundleIdentifier")
     func subPaneFrecencyIsScopedToSubPane() async throws {
-        let liveCatalog = MacOSSystemSettingsCatalog(isPortableMac: true, preferredLanguages: ["en"])
-        let panes = liveCatalog.loadPanes()
+        let panes = Self.liveCatalog.loadPanes()
         let batteryPane = try #require(panes.first { $0.bundleID == "com.apple.Battery-Settings.extension" })
         #expect(batteryPane.legacyBundleID == "com.apple.preference.battery")
 
-        let engine = try Self.makeEngine(catalog: liveCatalog)
+        let engine = try Self.makeEngine(catalog: Self.liveCatalog)
 
-        let fda = try #require((await engine.search("full disk access", limit: 5)).matches.first)
+        let fda = try await Self.top(engine, "full disk access", limit: 5)
         #expect(fda.actionURL == "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
-
         engine.recordSelection(query: "full disk access", match: fda)
 
-        let fdaAfter = try #require((await engine.search("full disk access", limit: 5)).matches.first)
+        let fdaAfter = try await Self.top(engine, "full disk access", limit: 5)
         #expect(fdaAfter.id == fda.id)
         #expect(fdaAfter.frecencyScore > 0)
+        #expect((try await Self.top(engine, "time zone", limit: 5)).item.name == "Date & Time")
 
-        let timeZone = try #require((await engine.search("time zone", limit: 5)).matches.first)
-        #expect(timeZone.item.name == "Date & Time")
-
-        let privacy = try #require((await engine.search("privacy", limit: 5)).matches.first)
+        let privacy = try await Self.top(engine, "privacy", limit: 5)
         #expect(privacy.item.name == "Privacy & Security")
         #expect(privacy.id == "setting:com.apple.settings.PrivacySecurity.extension")
         #expect(privacy.frecencyScore == 0)
 
         // Selecting Battery Health must give 0 boost to Battery and Low Power Mode.
-        let batteryHealth = try #require((await engine.search("battery health", limit: 5)).matches.first)
+        let batteryHealth = try await Self.top(engine, "battery health", limit: 5)
         #expect(batteryHealth.id == "setting:com.apple.Battery-Settings.extension:batteryhealth")
         engine.recordSelection(query: "battery health", match: batteryHealth)
+        #expect((try await Self.top(engine, "battery health", limit: 5)).frecencyScore > 0)
 
-        let batteryHealthAfter = try #require((await engine.search("battery health", limit: 5)).matches.first)
-        #expect(batteryHealthAfter.frecencyScore > 0)
-
-        let batteryAfter = try #require((await engine.search("battery", limit: 5)).matches.first)
+        let batteryAfter = try await Self.top(engine, "battery", limit: 5)
         #expect(batteryAfter.id == "setting:com.apple.Battery-Settings.extension")
         #expect(batteryAfter.frecencyScore == 0)
 
-        let lowPowerAfter = try #require((await engine.search("low power mode", limit: 5)).matches.first)
+        let lowPowerAfter = try await Self.top(engine, "low power mode", limit: 5)
         #expect(lowPowerAfter.id == "setting:com.apple.Battery-Settings.extension:currentSource")
         #expect(lowPowerAfter.frecencyScore == 0)
 
@@ -395,88 +326,70 @@ struct SystemSettingsSearchSourceTests {
             ),
         ])
         let sharedEngine = try Self.makeEngine(catalog: sharedCatalog)
-        let alpha = try #require((await sharedEngine.search("alpha option", limit: 5)).matches.first)
-        let beta = try #require((await sharedEngine.search("beta option", limit: 5)).matches.first)
+        let alpha = try await Self.top(sharedEngine, "alpha option", limit: 5)
+        let beta = try await Self.top(sharedEngine, "beta option", limit: 5)
         #expect(alpha.actionURL == sharedURL)
         #expect(beta.actionURL == sharedURL)
         #expect(alpha.id != beta.id)
         sharedEngine.recordSelection(query: "alpha option", match: alpha)
-        let alphaAfter = try #require((await sharedEngine.search("alpha option", limit: 5)).matches.first)
-        let betaAfter = try #require((await sharedEngine.search("beta option", limit: 5)).matches.first)
-        #expect(alphaAfter.frecencyScore > 0)
-        #expect(betaAfter.frecencyScore == 0)
+        #expect((try await Self.top(sharedEngine, "alpha option", limit: 5)).frecencyScore > 0)
+        #expect((try await Self.top(sharedEngine, "beta option", limit: 5)).frecencyScore == 0)
     }
 
     @Test("M6 live catalog: short technical aliases and compound Settings queries resolve accurately with no path leaks")
     func liveCatalogCompoundQueriesAndNoPathLeaks() async throws {
-        let liveCatalog = MacOSSystemSettingsCatalog(isPortableMac: true, preferredLanguages: ["en"])
-        let engine = try Self.makeEngine(catalog: liveCatalog)
+        let engine = try Self.makeEngine(catalog: Self.liveCatalog)
 
-        let dnsTop = try #require((await engine.search("settings:dns", limit: 10)).matches.first)
-        #expect(dnsTop.item.name == "Network")
+        #expect((try await Self.top(engine, "settings:dns")).item.name == "Network")
+        #expect((try await Self.top(engine, "settings:ip")).item.name == "Network")
 
-        let ipTop = try #require((await engine.search("settings:ip", limit: 10)).matches.first)
-        #expect(ipTop.item.name == "Network")
-
-        let tzTop = try #require((await engine.search("settings:timezone", limit: 10)).matches.first)
+        let tzTop = try await Self.top(engine, "settings:timezone")
         #expect(tzTop.item.name == "Date & Time")
         #expect(tzTop.actionURL == "x-apple.systempreferences:com.apple.preference.datetime?TimeZonePref")
+        #expect((try await Self.top(engine, "settings:permissions")).item.name == "Privacy & Security")
+        #expect((try await Self.top(engine, "settings:airpods")).item.name == "Bluetooth")
 
-        let permTop = try #require((await engine.search("settings:permissions", limit: 10)).matches.first)
-        #expect(permTop.item.name == "Privacy & Security")
-
-        let airpodsTop = try #require((await engine.search("settings:airpods", limit: 10)).matches.first)
-        #expect(airpodsTop.item.name == "Bluetooth")
-
-        let updatesTop = try #require((await engine.search("settings:updates", limit: 10)).matches.first)
+        let updatesTop = try await Self.top(engine, "settings:updates")
         #expect(updatesTop.item.name == "Software Update")
         #expect(updatesTop.id == "setting:com.apple.Software-Update-Settings.extension")
         let updatesURL = try #require(updatesTop.actionURL)
-        #expect(
-            updatesURL.contains("Software-Update")
-                || updatesURL.contains("com.apple.preferences.softwareupdate")
-        )
+        #expect(updatesURL.contains("Software-Update") || updatesURL.contains("com.apple.preferences.softwareupdate"))
 
-        let energyTop = try #require((await engine.search("settings:energy", limit: 10)).matches.first)
+        let energyTop = try await Self.top(engine, "settings:energy")
         #expect(energyTop.matchSource == .systemSetting)
         #expect(energyTop.id == "setting:com.apple.Battery-Settings.extension")
         #expect(energyTop.actionURL?.contains("com.apple.Battery-Settings.extension") == true)
         #expect(energyTop.item.name == "Battery")
         #expect(energyTop.item.name != "About")
 
-        let energySaverTop = try #require((await engine.search("settings:energy saver", limit: 10)).matches.first)
+        let energySaverTop = try await Self.top(engine, "settings:energy saver")
         #expect(energySaverTop.id == "setting:com.apple.Battery-Settings.extension")
         #expect(energySaverTop.item.name != "About")
 
         let desktopEngine = try Self.makeEngine(
             catalog: MacOSSystemSettingsCatalog(isPortableMac: false, preferredLanguages: ["en"])
         )
-        let desktopEnergyTop = try #require((await desktopEngine.search("settings:energy", limit: 10)).matches.first)
+        let desktopEnergyTop = try await Self.top(desktopEngine, "settings:energy")
         #expect(desktopEnergyTop.matchSource == .systemSetting)
         #expect(desktopEnergyTop.id == "setting:com.apple.Battery-Settings.extension")
         #expect(desktopEnergyTop.actionURL?.contains("com.apple.Battery-Settings.extension") == true)
         #expect(desktopEnergyTop.item.name != "About")
 
-        let cameraTop = try #require((await engine.search("settings:camera", limit: 10)).matches.first)
+        let cameraTop = try await Self.top(engine, "settings:camera")
         #expect(cameraTop.item.name == "Privacy & Security")
         #expect(cameraTop.actionURL == "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")
         #expect(cameraTop.id == "setting:com.apple.settings.PrivacySecurity.extension:Privacy_Camera")
 
-        let privacyCam = await engine.search("settings:privacy camera", limit: 10)
-        let privacyCamTop = try #require(privacyCam.matches.first)
+        let privacyCamTop = try await Self.top(engine, "settings:privacy camera")
         #expect(privacyCamTop.item.name == "Privacy & Security")
         #expect(privacyCamTop.actionURL == "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")
 
-        let networkDNS = await engine.search("settings:network dns", limit: 10)
-        let networkDNSTop = try #require(networkDNS.matches.first)
+        let networkDNSTop = try await Self.top(engine, "settings:network dns")
         #expect(networkDNSTop.item.name == "Network")
         #expect(networkDNSTop.actionURL == "x-apple.systempreferences:com.apple.preference.network?DNS")
 
-        let extSound = await engine.search("settings:extensionkit sound", limit: 10)
-        #expect(extSound.matches.isEmpty)
-
-        let libSound = await engine.search("settings:library sound", limit: 10)
-        #expect(libSound.matches.isEmpty)
+        #expect((await engine.search("settings:extensionkit sound", limit: 10)).matches.isEmpty)
+        #expect((await engine.search("settings:library sound", limit: 10)).matches.isEmpty)
     }
 
     @Test("M7 live catalog: German preferredLanguages resolves localized searchTerms and display names")
@@ -508,10 +421,8 @@ struct SystemSettingsSearchSourceTests {
 
     @Test("M7 live catalog: isPortableMac filters entry-level and group-level desktopOnly/portableOnly entries")
     func liveCatalogHardwareFiltering() async throws {
-        let portableCatalog = MacOSSystemSettingsCatalog(isPortableMac: true, preferredLanguages: ["en"])
         let desktopCatalog = MacOSSystemSettingsCatalog(isPortableMac: false, preferredLanguages: ["en"])
-
-        let portablePanes = portableCatalog.loadPanes()
+        let portablePanes = Self.liveCatalog.loadPanes()
         let desktopPanes = desktopCatalog.loadPanes()
 
         let portableBattery = try #require(portablePanes.first { $0.bundleID == "com.apple.Battery-Settings.extension" })
@@ -532,7 +443,7 @@ struct SystemSettingsSearchSourceTests {
         #expect(portableTrackpad.subPanes.contains { $0.title.localizedCaseInsensitiveContains("force click") })
         #expect(!desktopTrackpad.subPanes.contains { $0.title.localizedCaseInsensitiveContains("force click") })
 
-        let portableEngine = try Self.makeEngine(catalog: portableCatalog)
+        let portableEngine = try Self.makeEngine(catalog: Self.liveCatalog)
         let desktopEngine = try Self.makeEngine(catalog: desktopCatalog)
         let portableUPS = await portableEngine.search("settings:ups", limit: 10)
         let desktopUPS = await desktopEngine.search("settings:ups", limit: 10)
@@ -602,21 +513,9 @@ struct SystemSettingsSearchSourceTests {
     @Test("Bluetooth System Setting decisively beats Bluetooth File Exchange.app and files")
     func bluetoothRanksFirst() async throws {
         let items = [
-            IndexedItem(
-                path: "/System/Applications/Utilities/Bluetooth File Exchange.app",
-                name: "Bluetooth File Exchange.app",
-                kind: .application
-            ),
-            IndexedItem(
-                path: "/Users/test/Documents/bluetooth.txt",
-                name: "bluetooth.txt",
-                kind: .file
-            ),
-            IndexedItem(
-                path: "/Users/test/Documents/Bluetooth",
-                name: "Bluetooth",
-                kind: .file
-            ),
+            IndexedItem(path: "/System/Applications/Utilities/Bluetooth File Exchange.app", kind: .application),
+            IndexedItem(path: "/Users/test/Documents/bluetooth.txt", kind: .file),
+            IndexedItem(path: "/Users/test/Documents/Bluetooth", kind: .file),
         ]
         let engine = try Self.makeEngine(items: items)
 
@@ -634,21 +533,12 @@ struct SystemSettingsSearchSourceTests {
     @Test("blu prefix puts Bluetooth System Setting above Bluetooth File Exchange.app")
     func bluetoothPrefixRanksFirst() async throws {
         let items = [
-            IndexedItem(
-                path: "/System/Applications/Utilities/Bluetooth File Exchange.app",
-                name: "Bluetooth File Exchange.app",
-                kind: .application
-            ),
-            IndexedItem(
-                path: "/Users/test/Documents/blue_notes.md",
-                name: "blue_notes.md",
-                kind: .file
-            ),
+            IndexedItem(path: "/System/Applications/Utilities/Bluetooth File Exchange.app", kind: .application),
+            IndexedItem(path: "/Users/test/Documents/blue_notes.md", kind: .file),
         ]
         let engine = try Self.makeEngine(items: items)
 
-        let response = await engine.search("blu", limit: 10)
-        let top = try #require(response.matches.first)
+        let top = try await Self.top(engine, "blu")
         #expect(top.matchSource == .systemSetting)
         #expect(top.item.name == "Bluetooth")
         #expect(top.snippet == nil)
@@ -656,17 +546,8 @@ struct SystemSettingsSearchSourceTests {
 
     @Test("L1: date and time matches Date & Time with non-empty valid highlight ranges")
     func dateAndTimeEquivalence() async throws {
-        let items = [
-            IndexedItem(
-                path: "/Users/test/Documents/date_notes.txt",
-                name: "date_notes.txt",
-                kind: .file
-            ),
-        ]
-        let engine = try Self.makeEngine(items: items)
-
-        let response = await engine.search("date and time", limit: 10)
-        let top = try #require(response.matches.first)
+        let engine = try Self.makeEngine(items: [IndexedItem(path: "/Users/test/Documents/date_notes.txt", kind: .file)])
+        let top = try await Self.top(engine, "date and time")
         #expect(top.matchSource == .systemSetting)
         #expect(top.item.name == "Date & Time")
         #expect(top.actionURL == "x-apple.systempreferences:com.apple.Date-Time-Settings.extension")
@@ -678,20 +559,14 @@ struct SystemSettingsSearchSourceTests {
 
     @Test("privacy and full disk access rank Privacy & Security first with snippet and deep-link")
     func privacyAndFullDiskAccess() async throws {
-        let engine = try Self.makeEngine(items: [
-            IndexedItem(
-                path: "/Users/test/Documents/privacy_policy.pdf",
-                name: "privacy_policy.pdf",
-                kind: .file
-            ),
-        ])
+        let engine = try Self.makeEngine(items: [IndexedItem(path: "/Users/test/Documents/privacy_policy.pdf", kind: .file)])
 
-        let privacyTop = try #require((await engine.search("privacy", limit: 10)).matches.first)
+        let privacyTop = try await Self.top(engine, "privacy")
         #expect(privacyTop.matchSource == .systemSetting)
         #expect(privacyTop.item.name == "Privacy & Security")
         #expect(privacyTop.snippet == nil)
 
-        let fdaTop = try #require((await engine.search("full disk access", limit: 10)).matches.first)
+        let fdaTop = try await Self.top(engine, "full disk access")
         #expect(fdaTop.matchSource == .systemSetting)
         #expect(fdaTop.item.name == "Privacy & Security")
         #expect(fdaTop.snippet == "Full Disk Access")
@@ -700,16 +575,10 @@ struct SystemSettingsSearchSourceTests {
 
     @Test("wifi and wi-fi rank Wi-Fi first including Unicode hyphen normalization")
     func wifiAndUnicodeHyphen() async throws {
-        let engine = try Self.makeEngine(items: [
-            IndexedItem(
-                path: "/Users/test/Documents/wifi.txt",
-                name: "wifi.txt",
-                kind: .file
-            ),
-        ])
+        let engine = try Self.makeEngine(items: [IndexedItem(path: "/Users/test/Documents/wifi.txt", kind: .file)])
 
         for query in ["wifi", "wi-fi", "wi\u{2011}fi"] {
-            let top = try #require((await engine.search(query, limit: 10)).matches.first)
+            let top = try await Self.top(engine, query)
             #expect(top.matchSource == .systemSetting)
             #expect(top.item.name == "Wi-Fi")
         }
@@ -717,14 +586,7 @@ struct SystemSettingsSearchSourceTests {
 
     @Test("Short query cal picks Calculator.app and does not falsely match Privacy & Security Calendars keyword")
     func shortQueryGuardProtectsCalculator() async throws {
-        let engine = try Self.makeEngine(items: [
-            IndexedItem(
-                path: "/System/Applications/Calculator.app",
-                name: "Calculator.app",
-                kind: .application
-            ),
-        ])
-
+        let engine = try Self.makeEngine(items: [IndexedItem(path: "/System/Applications/Calculator.app", kind: .application)])
         let response = await engine.search("cal", limit: 10)
         let top = try #require(response.matches.first)
         #expect(top.item.name == "Calculator.app")
@@ -737,7 +599,7 @@ struct SystemSettingsSearchSourceTests {
         let engine = try Self.makeEngine()
 
         for query in ["dns", "vpn"] {
-            let top = try #require((await engine.search(query, limit: 10)).matches.first)
+            let top = try await Self.top(engine, query)
             #expect(top.matchSource == .systemSetting)
             #expect(top.item.name == "Network")
         }
@@ -746,16 +608,8 @@ struct SystemSettingsSearchSourceTests {
     @Test("Kind filter prefixes setting:, settings:, and pref: isolate System Settings; app: and file: exclude them")
     func kindFilterPrefixes() async throws {
         let items = [
-            IndexedItem(
-                path: "/System/Applications/Utilities/Bluetooth File Exchange.app",
-                name: "Bluetooth File Exchange.app",
-                kind: .application
-            ),
-            IndexedItem(
-                path: "/Users/test/Documents/bluetooth_notes.txt",
-                name: "bluetooth_notes.txt",
-                kind: .file
-            ),
+            IndexedItem(path: "/System/Applications/Utilities/Bluetooth File Exchange.app", kind: .application),
+            IndexedItem(path: "/Users/test/Documents/bluetooth_notes.txt", kind: .file),
         ]
         let engine = try Self.makeEngine(items: items)
 

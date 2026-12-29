@@ -419,26 +419,21 @@ public enum HybridRanker {
         )
     }
 
-    private static func compareRankedMatches(_ lhs: SearchMatch, _ rhs: SearchMatch) -> Bool {
-        if lhs.score != rhs.score {
-            return lhs.score > rhs.score
-        }
-        if lhs.lexicalScore != rhs.lexicalScore {
-            return lhs.lexicalScore > rhs.lexicalScore
-        }
+    private static func compareCoreRank(_ lhs: SearchMatch, _ rhs: SearchMatch) -> Bool? {
+        if lhs.score != rhs.score { return lhs.score > rhs.score }
+        if lhs.lexicalScore != rhs.lexicalScore { return lhs.lexicalScore > rhs.lexicalScore }
         let lIsApp = lhs.item.kind == .application
         let rIsApp = rhs.item.kind == .application
-        if lIsApp != rIsApp {
-            return lIsApp
-        }
-        if lhs.item.modifiedAt != rhs.item.modifiedAt {
-            return lhs.item.modifiedAt > rhs.item.modifiedAt
-        }
+        if lIsApp != rIsApp { return lIsApp }
+        if lhs.item.modifiedAt != rhs.item.modifiedAt { return lhs.item.modifiedAt > rhs.item.modifiedAt }
         let lNameCount = lhs.item.name.utf8.count
         let rNameCount = rhs.item.name.utf8.count
-        if lNameCount != rNameCount {
-            return lNameCount < rNameCount
-        }
+        if lNameCount != rNameCount { return lNameCount < rNameCount }
+        return nil
+    }
+
+    private static func compareRankedMatches(_ lhs: SearchMatch, _ rhs: SearchMatch) -> Bool {
+        if let result = compareCoreRank(lhs, rhs) { return result }
         if lhs.item.lowercasePath != rhs.item.lowercasePath {
             return lhs.item.lowercasePath < rhs.item.lowercasePath
         }
@@ -446,21 +441,7 @@ public enum HybridRanker {
     }
 
     private static func isBetterMergedMatch(_ candidate: SearchMatch, than existing: SearchMatch) -> Bool {
-        if candidate.score != existing.score {
-            return candidate.score > existing.score
-        }
-        if candidate.lexicalScore != existing.lexicalScore {
-            return candidate.lexicalScore > existing.lexicalScore
-        }
-        let cIsApp = candidate.item.kind == .application
-        let eIsApp = existing.item.kind == .application
-        if cIsApp != eIsApp {
-            return cIsApp
-        }
-        if candidate.item.modifiedAt != existing.item.modifiedAt {
-            return candidate.item.modifiedAt > existing.item.modifiedAt
-        }
-        return candidate.item.name.utf8.count < existing.item.name.utf8.count
+        compareCoreRank(candidate, existing) ?? false
     }
 
     @inline(__always)

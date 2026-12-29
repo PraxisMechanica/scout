@@ -552,27 +552,10 @@ final class SearchViewModel: ObservableObject {
                 if let systemSettingsSource {
                     async let spotlightHits = spotlightSource.search(query: parsed, limit: 25)
                     async let settingsHits = systemSettingsSource.search(query: parsed, limit: 25)
-                    let resolvedSettings = await settingsHits
-                    let resolvedSpotlight = await spotlightHits
-                    if resolvedSettings.isEmpty {
-                        results = HybridRanker.deduplicatePreservingOrder(
-                            resolvedSpotlight,
-                            limit: 25,
-                            kindFilter: parsed.kindFilter
-                        )
-                    } else if resolvedSpotlight.isEmpty {
-                        results = HybridRanker.deduplicatePreservingOrder(
-                            resolvedSettings,
-                            limit: 25,
-                            kindFilter: parsed.kindFilter
-                        )
-                    } else {
-                        results = HybridRanker.merge(
-                            sourceMatches: [resolvedSettings, resolvedSpotlight],
-                            limit: 25,
-                            kindFilter: parsed.kindFilter
-                        )
-                    }
+                    let nonEmpty = [await settingsHits, await spotlightHits].filter { !$0.isEmpty }
+                    results = nonEmpty.count == 1
+                        ? HybridRanker.deduplicatePreservingOrder(nonEmpty[0], limit: 25, kindFilter: parsed.kindFilter)
+                        : HybridRanker.merge(sourceMatches: nonEmpty, limit: 25, kindFilter: parsed.kindFilter)
                 } else {
                     results = HybridRanker.deduplicatePreservingOrder(
                         await spotlightSource.search(query: parsed, limit: 25),

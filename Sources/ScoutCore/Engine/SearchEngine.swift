@@ -223,21 +223,9 @@ public final class SearchEngine: @unchecked Sendable {
                 return collected
             }
             let nonEmptySources = sourceResults.filter { !$0.isEmpty }
-            if nonEmptySources.isEmpty {
-                matches = []
-            } else if nonEmptySources.count == 1 {
-                matches = HybridRanker.deduplicatePreservingOrder(
-                    nonEmptySources[0],
-                    limit: limit,
-                    kindFilter: query.kindFilter
-                )
-            } else {
-                matches = HybridRanker.merge(
-                    sourceMatches: sourceResults,
-                    limit: limit,
-                    kindFilter: query.kindFilter
-                )
-            }
+            matches = nonEmptySources.count == 1
+                ? HybridRanker.deduplicatePreservingOrder(nonEmptySources[0], limit: limit, kindFilter: query.kindFilter)
+                : HybridRanker.merge(sourceMatches: nonEmptySources, limit: limit, kindFilter: query.kindFilter)
         }
 
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNanos) / 1_000_000.0
