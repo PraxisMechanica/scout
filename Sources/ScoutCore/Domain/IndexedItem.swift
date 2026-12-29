@@ -20,6 +20,10 @@ public struct IndexedItem: Sendable, Hashable, Identifiable {
     public let size: Int64
     public let charMask: UInt64
 
+    public var stem: String {
+        PathTokenizer.filenameStem(name: name, kind: kind, ext: ext)
+    }
+
     public init(
         id: Int64,
         path: String,
