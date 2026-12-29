@@ -16,6 +16,7 @@ public final class SearchEngine: @unchecked Sendable {
     public let vectorIndex: VectorIndex
     public let embedder: any TextEmbedder
     public let documentExtractor: any DocumentExtractor
+    public let systemSettingsSource: SystemSettingsSearchSource?
 
     private let crawler: any FileSystemCrawler
     private let watcherFactory: any FileSystemWatcherFactory
@@ -46,7 +47,8 @@ public final class SearchEngine: @unchecked Sendable {
         extraSources: [any SearchSource] = [],
         weights: HybridRanker.Weights = .default,
         crawler: (any FileSystemCrawler)? = nil,
-        watcherFactory: any FileSystemWatcherFactory = FSEventsWatcherFactory()
+        watcherFactory: any FileSystemWatcherFactory = FSEventsWatcherFactory(),
+        systemSettingsCatalog: (any SystemSettingsCatalog)? = nil
     ) throws {
         self.config = config
         self.database = try IndexDatabase(path: config.databasePath)
@@ -57,7 +59,17 @@ public final class SearchEngine: @unchecked Sendable {
         self.crawler = crawler ?? APFSCrawler(config: config)
         self.watcherFactory = watcherFactory
         self.weights = weights
-        self.extraSources = extraSources
+        if config.enableSystemSettings {
+            let settingsSource = SystemSettingsSearchSource(
+                catalog: systemSettingsCatalog ?? MacOSSystemSettingsCatalog(),
+                database: database
+            )
+            self.systemSettingsSource = settingsSource
+            self.extraSources = [settingsSource] + extraSources
+        } else {
+            self.systemSettingsSource = nil
+            self.extraSources = extraSources
+        }
         self.primarySource = IndexedFileSearchSource(
             trigramIndex: trigramIndex,
             vectorIndex: vectorIndex,
@@ -231,6 +243,13 @@ public final class SearchEngine: @unchecked Sendable {
         try? database.recordSelection(
             queryPrefix: ParsedQuery(query).lowercase,
             itemPath: item.path
+        )
+    }
+
+    public func recordSelection(query: String, match: SearchMatch) {
+        try? database.recordSelection(
+            queryPrefix: ParsedQuery(query).lowercase,
+            itemPath: match.actionURL ?? match.item.path
         )
     }
 

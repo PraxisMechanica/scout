@@ -271,7 +271,7 @@ struct SearchHUDView: View {
                             match: entry.match,
                             index: entry.index,
                             isSelected: entry.index == viewModel.selectedIndex,
-                            icon: viewModel.iconCache.icon(forPath: entry.match.item.path)
+                            icon: viewModel.iconCache.icon(for: entry.match.item)
                         )
                         .id(entry.rowID)
                         .contentShape(Rectangle())
@@ -501,7 +501,11 @@ private struct SearchResultRow: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                Text(Self.abbreviatedParentPath(for: match.item.path))
+                Text(
+                    match.matchSource == .systemSetting
+                        ? "System Settings"
+                        : Self.abbreviatedParentPath(for: match.item.path)
+                )
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -557,6 +561,8 @@ private struct SearchResultRow: View {
             return "semantic"
         case .fileContent:
             return "content"
+        case .systemSetting:
+            return "settings"
         case .application, .filename:
             return nil
         }

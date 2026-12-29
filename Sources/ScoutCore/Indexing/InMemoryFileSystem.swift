@@ -589,6 +589,9 @@ public final class InMemoryFileSystem: FileSystemCrawler, FileSystemWatcherFacto
                         onProgress?(items.count)
                     }
 
+                case .systemSetting:
+                    continue
+
                 case .folder:
                     guard !isExcludedDirectory(name: child.name, path: child.path) else { continue }
 
@@ -721,6 +724,14 @@ public final class InMemoryFileSystem: FileSystemCrawler, FileSystemWatcherFacto
                 path: entry.path,
                 name: entry.name,
                 kind: .file,
+                modifiedAt: entry.modifiedAt,
+                size: entry.size
+            )
+        case .systemSetting:
+            return IndexedItem(
+                path: entry.path,
+                name: entry.name,
+                kind: .systemSetting,
                 modifiedAt: entry.modifiedAt,
                 size: entry.size
             )
