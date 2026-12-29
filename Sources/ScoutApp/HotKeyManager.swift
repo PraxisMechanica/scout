@@ -1,10 +1,11 @@
 import Carbon
 import Foundation
+import ScoutCore
 
 /// Registers global Carbon hotkeys for Scout (`⌘ + Space` primary and optional `⌥ + Space` fallback)
 /// and forwards triggers onto the main actor.
 @MainActor
-public final class HotKeyManager {
+public final class HotKeyManager: HotKeyRegistering {
     private nonisolated static let hotKeySignature: OSType = 0x5343_4F54 // "SCOT"
     private nonisolated static let primaryHotKeyID: UInt32 = 1
     private nonisolated static let fallbackHotKeyID: UInt32 = 2
@@ -69,30 +70,38 @@ public final class HotKeyManager {
     }
 
     /// Installs the Carbon keyboard event handler (if needed) and registers the primary
-    /// `⌘ + Space` hotkey and optional `⌥ + Space` fallback hotkey.
-    public func registerPrimaryAndFallback(enablePrimary: Bool = true, enableFallback: Bool = true) {
+    /// `⌘ + Space` hotkey (exclusively) and optional `⌥ + Space` fallback hotkey.
+    @discardableResult
+    public func register(enablePrimary: Bool = true, enableFallback: Bool = true) -> HotKeyRegistrationResult {
         unregisterAll()
 
         guard enablePrimary || enableFallback else {
-            return
+            return .none
         }
 
-        guard installEventHandler() == noErr else {
-            return
+        let handlerStatus = installEventHandler()
+        guard handlerStatus == noErr else {
+            return HotKeyRegistrationResult(
+                isPrimaryRegistered: false,
+                isFallbackRegistered: false,
+                primaryStatus: enablePrimary ? Int32(handlerStatus) : 0,
+                fallbackStatus: enableFallback ? Int32(handlerStatus) : 0
+            )
         }
 
+        var primaryStatus: OSStatus = 0
         if enablePrimary {
             let primaryID = EventHotKeyID(
                 signature: Self.hotKeySignature,
                 id: Self.primaryHotKeyID
             )
             var newPrimaryRef: EventHotKeyRef?
-            let primaryStatus = RegisterEventHotKey(
+            primaryStatus = RegisterEventHotKey(
                 UInt32(kVK_Space),
                 UInt32(cmdKey),
                 primaryID,
                 GetApplicationEventTarget(),
-                0,
+                OptionBits(kEventHotKeyExclusive),
                 &newPrimaryRef
             )
             if primaryStatus == noErr, let newPrimaryRef {
@@ -101,13 +110,14 @@ public final class HotKeyManager {
             }
         }
 
+        var fallbackStatus: OSStatus = 0
         if enableFallback {
             let fallbackID = EventHotKeyID(
                 signature: Self.hotKeySignature,
                 id: Self.fallbackHotKeyID
             )
             var newFallbackRef: EventHotKeyRef?
-            let fallbackStatus = RegisterEventHotKey(
+            fallbackStatus = RegisterEventHotKey(
                 UInt32(kVK_Space),
                 UInt32(optionKey),
                 fallbackID,
@@ -120,6 +130,13 @@ public final class HotKeyManager {
                 isFallbackRegistered = true
             }
         }
+
+        return HotKeyRegistrationResult(
+            isPrimaryRegistered: isPrimaryRegistered,
+            isFallbackRegistered: isFallbackRegistered,
+            primaryStatus: Int32(primaryStatus),
+            fallbackStatus: Int32(fallbackStatus)
+        )
     }
 
     /// Unregisters all registered hotkeys and removes the Carbon event handler.

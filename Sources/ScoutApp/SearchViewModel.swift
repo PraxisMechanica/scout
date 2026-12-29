@@ -52,7 +52,7 @@ final class SearchViewModel: ObservableObject {
     @Published var activeTab: SearchTab = .scout
     @Published private(set) var availableTabs: [SearchTab] = [.scout, .spotlight]
     @Published private(set) var isSearchingSpotlight: Bool = false
-    @Published var spotlightState: SpotlightShortcutState = .spotlightOwnsCmdSpace
+    @Published private(set) var hotkeyState: HotkeyCoordinatorState
     @Published var inaccessibleRoots: [String] = []
     @Published var dismissedSpotlightBanner: Bool = false
     @Published var dismissedAccessBanner: Bool = false
@@ -61,8 +61,21 @@ final class SearchViewModel: ObservableObject {
     @Published var launchAtLoginEnabled: Bool = false
     @Published var settingsErrorMessage: String?
 
+    var spotlightState: SpotlightHotKeyState {
+        hotkeyState.spotlightState
+    }
+
+    var isCmdSpaceRegistered: Bool {
+        hotkeyState.isPrimaryRegistered
+    }
+
+    var activeShortcutLabel: String {
+        hotkeyState.activeShortcutLabel
+    }
+
     let engine: SearchEngine
     let settings: ScoutSettings
+    let hotkeyCoordinator: ScoutHotkeyCoordinator
     let iconCache: IconCache
     private let spotlightSource: SpotlightSearchSource
     private let systemSettingsSource: SystemSettingsSearchSource
@@ -77,13 +90,11 @@ final class SearchViewModel: ObservableObject {
     var onHidePanel: (() -> Void)?
     var onSelectionChanged: ((URL?) -> Void)?
     var onDesiredHeightChanged: ((CGFloat) -> Void)?
-    var onHotkeysChanged: (() -> Void)?
     var onFocusSearchField: ((Bool) -> Void)?
 
     private var searchTask: Task<Void, Never>?
     private var startTask: Task<Void, Never>?
     private var reindexTask: Task<Void, Never>?
-    private var hotkeyTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private let statusSequence = StatusSequence()
     private var latestStatusSequence: UInt64 = 0
@@ -105,6 +116,7 @@ final class SearchViewModel: ObservableObject {
     init(
         engine: SearchEngine,
         settings: ScoutSettings? = nil,
+        hotkeyCoordinator: ScoutHotkeyCoordinator,
         iconCache: IconCache? = nil,
         spotlightSource: SpotlightSearchSource = SpotlightSearchSource(),
         systemSettingsSource: SystemSettingsSearchSource? = nil,
@@ -116,7 +128,10 @@ final class SearchViewModel: ObservableObject {
         }
     ) {
         self.engine = engine
-        self.settings = settings ?? ScoutSettings()
+        let resolvedSettings = settings ?? ScoutSettings()
+        self.settings = resolvedSettings
+        self.hotkeyCoordinator = hotkeyCoordinator
+        self.hotkeyState = hotkeyCoordinator.state
         self.iconCache = iconCache ?? IconCache()
         self.spotlightSource = spotlightSource
         self.systemSettingsSource = systemSettingsSource
@@ -126,9 +141,14 @@ final class SearchViewModel: ObservableObject {
         self.revealURLs = revealURLs
         self.copyText = copyText
         self.availableTabs = ExternalLauncherHelper.availableTabs()
-        self.spotlightState = SpotlightHotkeyHelper.currentState()
         self.launchAtLoginEnabled = Bundle.main.bundleURL.pathExtension == "app"
             && SMAppService.mainApp.status == .enabled
+
+        hotkeyCoordinator.onStateChanged = { [weak self] updated in
+            self?.hotkeyState = updated
+            self?.settingsErrorMessage = updated.lastError
+            self?.notifyDesiredHeight()
+        }
     }
 
     var selectedURL: URL? {
@@ -143,7 +163,7 @@ final class SearchViewModel: ObservableObject {
     }
 
     var activeBanner: SearchHUDBanner? {
-        if spotlightState == .spotlightOwnsCmdSpace && !dismissedSpotlightBanner {
+        if spotlightState == .enabledCmdSpace && !isCmdSpaceRegistered && !dismissedSpotlightBanner {
             return .spotlight
         }
         if !inaccessibleRoots.isEmpty && !dismissedAccessBanner {
@@ -194,7 +214,7 @@ final class SearchViewModel: ObservableObject {
     func start() {
         guard !hasStarted else { return }
         hasStarted = true
-        spotlightState = SpotlightHotkeyHelper.currentState()
+        hotkeyCoordinator.start()
 
         let statusSequence = self.statusSequence
         engine.setStatusHandler { [weak self] status in
@@ -217,15 +237,13 @@ final class SearchViewModel: ObservableObject {
         startTask = nil
         reindexTask?.cancel()
         reindexTask = nil
-        hotkeyTask?.cancel()
-        hotkeyTask = nil
         toastTask?.cancel()
         toastTask = nil
         engine.stop()
     }
 
     func prepareForShow() {
-        spotlightState = SpotlightHotkeyHelper.currentState()
+        hotkeyCoordinator.refreshState()
         availableTabs = ExternalLauncherHelper.availableTabs()
         focusRequestToken &+= 1
         let wasOnOtherTab = activeTab != .scout
@@ -359,7 +377,7 @@ final class SearchViewModel: ObservableObject {
         }
     }
 
-    func setReplaceSpotlightCmdSpace(_ enabled: Bool) {
+    func setCmdSpaceEnabled(_ enabled: Bool) {
         if enabled {
             takeOverCmdSpace()
         } else {
@@ -368,15 +386,13 @@ final class SearchViewModel: ObservableObject {
     }
 
     func setOptionSpaceFallback(_ enabled: Bool) {
-        settings.enableOptionSpaceFallback = enabled
-        settingsErrorMessage = nil
-        onHotkeysChanged?()
+        hotkeyCoordinator.setOptionSpaceFallback(enabled)
     }
 
     func refreshSettingsState() {
-        spotlightState = SpotlightHotkeyHelper.currentState()
+        hotkeyCoordinator.refreshState()
         launchAtLoginEnabled = isBundledApp && SMAppService.mainApp.status == .enabled
-        settingsErrorMessage = nil
+        settingsErrorMessage = hotkeyState.lastError
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
@@ -390,7 +406,7 @@ final class SearchViewModel: ObservableObject {
             } else {
                 try SMAppService.mainApp.unregister()
             }
-            settingsErrorMessage = nil
+            settingsErrorMessage = hotkeyState.lastError
         } catch {
             settingsErrorMessage = error.localizedDescription
             showToast(error.localizedDescription, duration: 2.5)
@@ -398,70 +414,26 @@ final class SearchViewModel: ObservableObject {
         launchAtLoginEnabled = SMAppService.mainApp.status == .enabled
     }
 
-    func performLaunchSpotlightTakeoverIfNeeded() {
-        guard settings.replaceSpotlightCmdSpace else { return }
-        guard SpotlightHotkeyHelper.currentState() == .spotlightOwnsCmdSpace else { return }
-
-        hotkeyTask?.cancel()
-        hotkeyTask = Task { @MainActor [weak self] in
-            do {
-                try await SpotlightHotkeyHelper.disableSpotlightCmdSpaceAsync()
-                guard !Task.isCancelled, let self else { return }
-                self.spotlightState = SpotlightHotkeyHelper.currentState()
-                self.onHotkeysChanged?()
-                self.notifyDesiredHeight()
-            } catch {
-                guard !Task.isCancelled, let self else { return }
-                self.spotlightState = .spotlightOwnsCmdSpace
-                self.notifyDesiredHeight()
-            }
-        }
-    }
-
     func takeOverCmdSpace() {
-        settings.replaceSpotlightCmdSpace = true
         dismissedSpotlightBanner = false
-        settingsErrorMessage = nil
-        hotkeyTask?.cancel()
-        hotkeyTask = Task { @MainActor [weak self] in
-            do {
-                try await SpotlightHotkeyHelper.disableSpotlightCmdSpaceAsync()
-                guard !Task.isCancelled, let self else { return }
-                self.spotlightState = SpotlightHotkeyHelper.currentState()
-                self.onHotkeysChanged?()
-                self.notifyDesiredHeight()
-                self.showToast("⌘ + Space bound to Scout")
-            } catch {
-                guard !Task.isCancelled, let self else { return }
-                self.spotlightState = .spotlightOwnsCmdSpace
-                self.settingsErrorMessage = error.localizedDescription
-                self.onHotkeysChanged?()
-                self.notifyDesiredHeight()
-                self.showToast(error.localizedDescription, duration: 2.5)
-            }
+        let updated = hotkeyCoordinator.enableCmdSpace()
+        if let error = updated.lastError {
+            showToast(error, duration: 3.0)
+        } else if updated.ownsSpotlightDisable {
+            showToast("⌘ + Space bound to Scout (Spotlight disabled)")
+        } else if updated.isPrimaryRegistered {
+            showToast("⌘ + Space bound to Scout")
         }
     }
 
     func restoreSpotlightCmdSpace() {
-        settings.replaceSpotlightCmdSpace = false
-        settingsErrorMessage = nil
-        onHotkeysChanged?()
-        hotkeyTask?.cancel()
-        hotkeyTask = Task { @MainActor [weak self] in
-            do {
-                try await SpotlightHotkeyHelper.restoreSpotlightCmdSpaceAsync()
-                guard !Task.isCancelled, let self else { return }
-                self.spotlightState = SpotlightHotkeyHelper.currentState()
-                self.onHotkeysChanged?()
-                self.notifyDesiredHeight()
-                self.showToast("Spotlight restored on ⌘ + Space (use ⌥ + Space for Scout)", duration: 2.5)
-            } catch {
-                guard !Task.isCancelled, let self else { return }
-                self.spotlightState = SpotlightHotkeyHelper.currentState()
-                self.settingsErrorMessage = error.localizedDescription
-                self.notifyDesiredHeight()
-                self.showToast(error.localizedDescription, duration: 2.5)
-            }
+        let updated = hotkeyCoordinator.disableCmdSpace()
+        if let error = updated.lastError {
+            showToast(error, duration: 3.0)
+        } else if updated.spotlightState == .enabledCmdSpace {
+            showToast("Spotlight restored on ⌘ + Space (use ⌥ + Space for Scout)", duration: 2.5)
+        } else {
+            showToast("Using ⌥ + Space for Scout", duration: 2.5)
         }
     }
 

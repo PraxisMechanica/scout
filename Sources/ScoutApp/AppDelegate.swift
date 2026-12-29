@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var settingsWindow: NSWindow?
     private var quickLook: QuickLookController?
     private var hotKeyManager: HotKeyManager?
+    private var hotkeyCoordinator: ScoutHotkeyCoordinator?
     private var statusItem: NSStatusItem?
     private var keyMonitor: Any?
     private var appActivationObserver: NSObjectProtocol?
@@ -30,7 +31,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let createdSettings = ScoutSettings()
-        let createdViewModel = SearchViewModel(engine: createdEngine, settings: createdSettings)
+        let createdHotKeyManager = HotKeyManager()
+        let createdCoordinator = ScoutHotkeyCoordinator(
+            registrar: createdHotKeyManager,
+            store: SpotlightHotkeyStore(),
+            preferences: createdSettings
+        )
+        let createdViewModel = SearchViewModel(
+            engine: createdEngine,
+            settings: createdSettings,
+            hotkeyCoordinator: createdCoordinator
+        )
         let createdQuickLook = QuickLookController()
         let createdPanel = SearchPanel(
             contentRect: NSRect(
@@ -40,7 +51,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 height: createdViewModel.desiredPanelHeight
             )
         )
-        let createdHotKeyManager = HotKeyManager()
 
         createdPanel.quickLookController = createdQuickLook
         createdPanel.setRootView(
@@ -67,9 +77,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         createdViewModel.onDesiredHeightChanged = { [weak createdPanel] height in
             createdPanel?.updatePanelHeight(height)
         }
-        createdViewModel.onHotkeysChanged = { [weak self] in
-            self?.refreshHotkeys()
-        }
         createdViewModel.onFocusSearchField = { [weak createdPanel] selectAll in
             createdPanel?.focusSearchField(selectAll: selectAll)
         }
@@ -77,10 +84,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         createdHotKeyManager.onTrigger = { [weak self] in
             self?.togglePanel()
         }
-        createdHotKeyManager.registerPrimaryAndFallback(
-            enablePrimary: createdSettings.replaceSpotlightCmdSpace,
-            enableFallback: createdSettings.shouldBindOptionSpace
-        )
 
         engine = createdEngine
         settings = createdSettings
@@ -88,12 +91,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         quickLook = createdQuickLook
         panel = createdPanel
         hotKeyManager = createdHotKeyManager
+        hotkeyCoordinator = createdCoordinator
 
         setupStatusItem()
         installKeyMonitor()
         installAppActivationObserver()
         createdViewModel.start()
-        createdViewModel.performLaunchSpotlightTakeoverIfNeeded()
         if !createdSettings.hasShownFirstLaunchHUD && !CommandLine.arguments.contains("--smoke-check") {
             createdSettings.hasShownFirstLaunchHUD = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
@@ -103,9 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let settings, settings.replaceSpotlightCmdSpace, settings.restoreSpotlightOnQuit {
-            try? SpotlightHotkeyHelper.restoreSpotlightCmdSpace()
-        }
+        hotkeyCoordinator?.handleTerminate()
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil
@@ -114,7 +115,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
             appActivationObserver = nil
         }
-        hotKeyManager?.unregisterAll()
         quickLook?.closePreviewIfVisible()
         viewModel?.stop()
     }
@@ -139,14 +139,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func hidePanel() {
         quickLook?.closePreviewIfVisible()
         panel?.hidePanel()
-    }
-
-    private func refreshHotkeys() {
-        guard let settings else { return }
-        hotKeyManager?.registerPrimaryAndFallback(
-            enablePrimary: settings.replaceSpotlightCmdSpace,
-            enableFallback: settings.shouldBindOptionSpace
-        )
     }
 
     private func openSettingsWindow() {
@@ -255,19 +247,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         menu.removeAllItems()
 
-        let spotlightState = SpotlightHotkeyHelper.currentState()
-        if let viewModel {
-            viewModel.spotlightState = spotlightState
-        }
+        let hotkeyState = hotkeyCoordinator?.refreshState()
 
-        let openItem = NSMenuItem(
-            title: "Open Scout",
-            action: #selector(openScoutFromMenu),
-            keyEquivalent: " "
-        )
-        openItem.keyEquivalentModifierMask = spotlightState == .availableForScout ? .command : .option
+        let hasPrimary = hotkeyState?.isPrimaryRegistered == true
+        let hasFallback = hotkeyState?.isFallbackRegistered == true
+        let openItem = NSMenuItem(title: "Open Scout", action: #selector(openScoutFromMenu), keyEquivalent: (hasPrimary || hasFallback) ? " " : "")
+        if hasPrimary { openItem.keyEquivalentModifierMask = .command } else if hasFallback { openItem.keyEquivalentModifierMask = .option }
         openItem.target = self
         menu.addItem(openItem)
+
+        if let error = hotkeyState?.lastError {
+            let errorItem = NSMenuItem(title: error, action: nil, keyEquivalent: "")
+            errorItem.isEnabled = false
+            menu.addItem(errorItem)
+        }
 
         let total = viewModel?.totalIndexed ?? 0
         let vectors = viewModel?.vectorIndexed ?? 0
@@ -290,12 +283,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
 
         let replaceSpotlightItem = NSMenuItem(
-            title: "Replace Spotlight on ⌘ + Space",
+            title: "Use ⌘ + Space for Scout",
             action: #selector(toggleReplaceSpotlightFromMenu),
             keyEquivalent: ""
         )
         replaceSpotlightItem.target = self
-        replaceSpotlightItem.state = (settings?.replaceSpotlightCmdSpace ?? false) ? .on : .off
+        replaceSpotlightItem.state = (hotkeyState?.isPrimaryRegistered == true) ? .on : .off
         menu.addItem(replaceSpotlightItem)
 
         let settingsItem = NSMenuItem(
@@ -354,8 +347,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleReplaceSpotlightFromMenu() {
-        guard let settings, let viewModel else { return }
-        viewModel.setReplaceSpotlightCmdSpace(!settings.replaceSpotlightCmdSpace)
+        guard let viewModel else { return }
+        viewModel.setCmdSpaceEnabled(!viewModel.isCmdSpaceRegistered)
     }
 
     @objc private func openSettingsFromMenu() {
