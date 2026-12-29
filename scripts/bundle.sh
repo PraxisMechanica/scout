@@ -32,6 +32,8 @@ BUILD_NUMBER="1"
 UNIVERSAL=0
 MAKE_DMG=0
 MAKE_ZIP=0
+RELAUNCH=0
+INSTALL_STAGE_DIR=""
 
 usage() {
     cat <<'EOF'
@@ -50,6 +52,7 @@ Options:
   --zip               Create <out>/Scout-<version>-<arch>.zip
   --install           Copy Scout.app to /Applications/Scout.app
   --install-user      Copy Scout.app to ~/Applications/Scout.app
+  --relaunch          Quit running Scout at install destination and relaunch after install
   -h, --help          Show this help message
 
 Signing auto-detection order (when --sign and CODESIGN_IDENTITY are unset):
@@ -147,6 +150,10 @@ while [[ $# -gt 0 ]]; do
             INSTALL_DEST="$HOME/Applications/Scout.app"
             shift
             ;;
+        --relaunch)
+            RELAUNCH=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -176,7 +183,7 @@ fi
 
 TMP_DIR="$(mktemp -d)"
 cleanup() {
-    rm -rf "$TMP_DIR"
+    rm -rf "$TMP_DIR" "${INSTALL_STAGE_DIR:-}"
 }
 trap cleanup EXIT
 
@@ -456,11 +463,50 @@ fi
 
 FINAL_APP="$APP_DIR"
 if [[ -n "$INSTALL_DEST" ]]; then
-    mkdir -p "$(dirname "$INSTALL_DEST")"
-    rm -rf "$INSTALL_DEST"
-    ditto "$APP_DIR" "$INSTALL_DEST"
+    INSTALL_PARENT="$(dirname "$INSTALL_DEST")"
+    mkdir -p "$INSTALL_PARENT"
+    INSTALL_STAGE_DIR="$(mktemp -d "$INSTALL_PARENT/.scout-install.XXXXXX")"
+    STAGED_APP="$INSTALL_STAGE_DIR/$(basename "$INSTALL_DEST")"
+    ditto "$APP_DIR" "$STAGED_APP"
+    codesign --verify --deep --strict "$STAGED_APP"
+
+    if [[ "$RELAUNCH" -eq 1 ]]; then
+        if command -v osascript >/dev/null 2>&1; then
+            osascript -e 'on run argv' -e 'tell application (item 1 of argv) to quit' -e 'end run' "$INSTALL_DEST" >/dev/null 2>&1 || true
+        fi
+        for _ in $(seq 1 30); do
+            if ! pgrep -f "^${INSTALL_DEST}/Contents/MacOS/Scout" >/dev/null 2>&1; then
+                break
+            fi
+            sleep 0.1
+        done
+    fi
+
+    if [[ -e "$INSTALL_DEST" ]]; then
+        swift - "$INSTALL_DEST" "$STAGED_APP" <<'SWIFT'
+import Foundation
+
+let dest = URL(fileURLWithPath: CommandLine.arguments[1])
+let staged = URL(fileURLWithPath: CommandLine.arguments[2])
+_ = try FileManager.default.replaceItemAt(
+    dest,
+    withItemAt: staged,
+    backupItemName: nil,
+    options: [.usingNewMetadataOnly]
+)
+SWIFT
+    else
+        mv "$STAGED_APP" "$INSTALL_DEST"
+    fi
+
+    rm -rf "$INSTALL_STAGE_DIR"
+    INSTALL_STAGE_DIR=""
     codesign --verify --deep --strict "$INSTALL_DEST"
     FINAL_APP="$INSTALL_DEST"
+
+    if [[ "$RELAUNCH" -eq 1 ]]; then
+        open -a "$INSTALL_DEST"
+    fi
 fi
 
 BIN_SIZE="$(du -sh "$FINAL_APP/Contents/MacOS/Scout" | awk '{print $1}')"

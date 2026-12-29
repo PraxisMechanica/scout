@@ -3,6 +3,7 @@ import SwiftUI
 struct SettingsView: View {
     @ObservedObject var viewModel: SearchViewModel
     @ObservedObject var settings: ScoutSettings
+    @ObservedObject var updater: AppUpdaterController
 
     private var useCmdSpaceBinding: Binding<Bool> {
         Binding(
@@ -54,6 +55,13 @@ struct SettingsView: View {
         viewModel.isCmdSpaceRegistered ? .green : .secondary
     }
 
+    private var isUpdateFailure: Bool {
+        if case .failed = updater.state {
+            return true
+        }
+        return false
+    }
+
     var body: some View {
         Form {
             Section("Shortcuts") {
@@ -84,6 +92,56 @@ struct SettingsView: View {
                         viewModel.openKeyboardShortcutsSettings()
                     }
                     .controlSize(.small)
+                }
+            }
+
+            Section("Updates") {
+                HStack(spacing: 8) {
+                    Text("Version v\(updater.currentVersion.description)")
+                    Spacer(minLength: 8)
+                    Text(updater.signingInfo.displayLabel)
+                        .font(.caption)
+                        .foregroundStyle(updater.signingInfo.preservesPermissionsAcrossUpdates ? Color.secondary : Color.orange)
+                        .multilineTextAlignment(.trailing)
+                }
+
+                HStack(spacing: 8) {
+                    if updater.isBusy {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Text(updater.statusText)
+                        .font(.caption)
+                        .foregroundStyle(isUpdateFailure ? .red : .secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                }
+
+                HStack(spacing: 8) {
+                    if let release = updater.availableRelease {
+                        Button("Update to v\(release.version.description) & Relaunch") {
+                            updater.installAvailableUpdate()
+                        }
+                        .controlSize(.small)
+                        .disabled(!updater.isBundledApp || updater.isBusy)
+
+                        Button("Release Notes") {
+                            updater.openReleaseNotes()
+                        }
+                        .controlSize(.small)
+                    } else {
+                        Button(updater.checkButtonTitle) {
+                            updater.checkForUpdates()
+                        }
+                        .controlSize(.small)
+                        .disabled(updater.isBusy)
+                    }
+                }
+
+                if updater.availableRelease != nil && !updater.isBundledApp {
+                    Text("Install Scout.app to update in place.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 

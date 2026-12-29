@@ -7,6 +7,7 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var engine: SearchEngine?
     private var settings: ScoutSettings?
+    private var updater: AppUpdaterController?
     private var viewModel: SearchViewModel?
     private var panel: SearchPanel?
     private var settingsWindow: NSWindow?
@@ -31,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let createdSettings = ScoutSettings()
+        let createdUpdater = AppUpdaterController()
         let createdHotKeyManager = HotKeyManager()
         let createdCoordinator = ScoutHotkeyCoordinator(
             registrar: createdHotKeyManager,
@@ -87,6 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         engine = createdEngine
         settings = createdSettings
+        updater = createdUpdater
         viewModel = createdViewModel
         quickLook = createdQuickLook
         panel = createdPanel
@@ -142,16 +145,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func openSettingsWindow() {
-        guard let viewModel, let settings else { return }
+        guard let viewModel, let settings, let updater else { return }
         hidePanel()
         viewModel.refreshSettingsState()
 
         if settingsWindow == nil {
             let hostingController = NSHostingController(
-                rootView: SettingsView(viewModel: viewModel, settings: settings)
+                rootView: SettingsView(viewModel: viewModel, settings: settings, updater: updater)
             )
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 380, height: 260),
+                contentRect: NSRect(x: 0, y: 0, width: 420, height: 390),
                 styleMask: [.titled, .closable],
                 backing: .buffered,
                 defer: false
@@ -159,7 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             window.title = "Scout Settings"
             window.isReleasedWhenClosed = false
             window.contentViewController = hostingController
-            window.setContentSize(NSSize(width: 380, height: 260))
+            window.setContentSize(NSSize(width: 420, height: 390))
             window.center()
             settingsWindow = window
         }
@@ -178,6 +181,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             withTitle: "Settings…",
             action: #selector(openSettingsFromMenu),
             keyEquivalent: ","
+        ).target = self
+        appMenu.addItem(
+            withTitle: "Check for Updates…",
+            action: #selector(checkForUpdatesFromMenu),
+            keyEquivalent: ""
         ).target = self
         appMenu.addItem(.separator())
         appMenu.addItem(
@@ -299,6 +307,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsItem.target = self
         menu.addItem(settingsItem)
 
+        let updatesItem = NSMenuItem(
+            title: "Check for Updates…",
+            action: #selector(checkForUpdatesFromMenu),
+            keyEquivalent: ""
+        )
+        updatesItem.target = self
+        menu.addItem(updatesItem)
+
         menu.addItem(.separator())
 
         let isBundledApp = Bundle.main.bundleURL.pathExtension == "app"
@@ -354,6 +370,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func openSettingsFromMenu() {
         DispatchQueue.main.async { [weak self] in
             self?.openSettingsWindow()
+        }
+    }
+
+    @objc private func checkForUpdatesFromMenu() {
+        DispatchQueue.main.async { [weak self] in
+            self?.openSettingsWindow()
+            self?.updater?.checkForUpdates()
         }
     }
 
