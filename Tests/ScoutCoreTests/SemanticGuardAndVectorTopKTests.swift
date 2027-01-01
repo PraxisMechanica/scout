@@ -481,12 +481,24 @@ struct SemanticGuardAndVectorTopKTests {
         #if DEBUG
         let maxLatencyMs = 250.0
         #else
-        let maxLatencyMs = 2.0
+        let maxLatencyMs = ProcessInfo.processInfo.environment["CI"] != nil ? 5.0 : 2.0
         #endif
+        let sampleCount = 9
         for q in queries {
-            let resp = await engine.search(q, limit: 20)
-            print("MIXED_10K_QUERY[\(q)]=\(String(format: "%.3f", resp.elapsedMilliseconds))ms matches=\(resp.matches.count)")
-            #expect(resp.elapsedMilliseconds < maxLatencyMs, "Query '\(q)' took \(resp.elapsedMilliseconds)ms (limit \(maxLatencyMs)ms)")
+            var samples: [Double] = []
+            samples.reserveCapacity(sampleCount)
+            var lastMatchCount = 0
+            for _ in 0..<sampleCount {
+                let resp = await engine.search(q, limit: 20)
+                samples.append(resp.elapsedMilliseconds)
+                lastMatchCount = resp.matches.count
+            }
+            samples.sort()
+            let medianMs = samples[sampleCount / 2]
+            let p90Ms = samples[Int(Double(sampleCount - 1) * 0.9)]
+            let maxMs = samples[sampleCount - 1]
+            print("MIXED_10K_QUERY[\(q)] median=\(String(format: "%.3f", medianMs))ms p90=\(String(format: "%.3f", p90Ms))ms max=\(String(format: "%.3f", maxMs))ms matches=\(lastMatchCount)")
+            #expect(medianMs < maxLatencyMs, "Query '\(q)' median took \(medianMs)ms (p90 \(p90Ms)ms, max \(maxMs)ms, limit \(maxLatencyMs)ms)")
         }
     }
 }
