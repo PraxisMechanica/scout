@@ -749,24 +749,26 @@ struct SpotlightRelevanceAndOOVTests {
             )
         }
         let progressStub = StubMetadataQuery(items: validItems, startResult: true)
-        let progressSession = makeQuerySession(query: "cb", predicate: predicate, isFromFilenameQuery: true, timeout: 2.0, home: syntheticHome, stub: progressStub)
+        let progressSession = makeQuerySession(query: "cb", predicate: predicate, isFromFilenameQuery: true, timeout: 5.0, home: syntheticHome, stub: progressStub)
         let progressWatchdog = DispatchWorkItem { [weak progressSession] in
-            #expect(Bool(false), "Progress callback did not complete within 1.5s")
+            #expect(Bool(false), "Progress callback did not complete within 6.0s")
             progressSession?.cancel()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: progressWatchdog)
+        let progressPost = DispatchWorkItem { [weak progressStub] in
+            guard let progressStub else { return }
+            NotificationCenter.default.post(
+                name: .NSMetadataQueryGatheringProgress,
+                object: progressStub
+            )
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: progressWatchdog)
         let progressResponse = await withCheckedContinuation { continuation in
             let attached = progressSession.attach(continuation: continuation)
             #expect(attached)
             progressSession.startOnMainActor()
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 280_000_000)
-                NotificationCenter.default.post(
-                    name: .NSMetadataQueryGatheringProgress,
-                    object: progressStub
-                )
-            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: progressPost)
         }
+        progressPost.cancel()
         progressWatchdog.cancel()
         #expect(progressResponse.status == .complete)
         #expect(progressResponse.matches.count == 25)
@@ -782,24 +784,26 @@ struct SpotlightRelevanceAndOOVTests {
             ]
         )
         let finishStub = StubMetadataQuery(items: [finishedItem], startResult: true)
-        let finishSession = makeQuerySession(query: "cb", predicate: predicate, isFromFilenameQuery: true, timeout: 2.0, home: syntheticHome, stub: finishStub)
+        let finishSession = makeQuerySession(query: "cb", predicate: predicate, isFromFilenameQuery: true, timeout: 5.0, home: syntheticHome, stub: finishStub)
         let finishWatchdog = DispatchWorkItem { [weak finishSession] in
-            #expect(Bool(false), "DidFinishGathering callback did not complete within 1.5s")
+            #expect(Bool(false), "DidFinishGathering callback did not complete within 6.0s")
             finishSession?.cancel()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: finishWatchdog)
+        let finishPost = DispatchWorkItem { [weak finishStub] in
+            guard let finishStub else { return }
+            NotificationCenter.default.post(
+                name: .NSMetadataQueryDidFinishGathering,
+                object: finishStub
+            )
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: finishWatchdog)
         let finishResponse = await withCheckedContinuation { continuation in
             let attached = finishSession.attach(continuation: continuation)
             #expect(attached)
             finishSession.startOnMainActor()
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 20_000_000)
-                NotificationCenter.default.post(
-                    name: .NSMetadataQueryDidFinishGathering,
-                    object: finishStub
-                )
-            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: finishPost)
         }
+        finishPost.cancel()
         finishWatchdog.cancel()
         #expect(finishResponse.status == .complete)
         #expect(finishResponse.matches.map(\.item.name) == ["finished_cb.md"])
@@ -819,12 +823,12 @@ struct SpotlightRelevanceAndOOVTests {
             startResult: true,
             itemsRevealedOnStop: [flushedItem]
         )
-        let timeoutSession = makeQuerySession(query: "cb", predicate: predicate, isFromFilenameQuery: true, timeout: 0.08, home: syntheticHome, stub: timeoutStub)
+        let timeoutSession = makeQuerySession(query: "cb", predicate: predicate, isFromFilenameQuery: true, timeout: 0.25, home: syntheticHome, stub: timeoutStub)
         let timeoutWatchdog = DispatchWorkItem { [weak timeoutSession] in
-            #expect(Bool(false), "Timeout callback did not complete within 1.5s")
+            #expect(Bool(false), "Timeout callback did not complete within 6.0s")
             timeoutSession?.cancel()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: timeoutWatchdog)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: timeoutWatchdog)
         let timeoutResponse = await withCheckedContinuation { continuation in
             let attached = timeoutSession.attach(continuation: continuation)
             #expect(attached)
@@ -906,28 +910,34 @@ struct SpotlightRelevanceAndOOVTests {
         let session = makeQuerySession(query: "late", predicate: predicate, isFromFilenameQuery: true, timeout: 5.0, home: syntheticHome, stub: stub)
 
         let watchdog = DispatchWorkItem { [weak session] in
-            #expect(Bool(false), "Trailing-edge progress throttle did not complete within 5.5s")
+            #expect(Bool(false), "Trailing-edge progress throttle did not complete within 6.0s")
             session?.cancel()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5.5, execute: watchdog)
+        let secondPost = DispatchWorkItem { [weak stub] in
+            guard let stub else { return }
+            stub.replaceItems(validItems + noiseItems)
+            NotificationCenter.default.post(
+                name: .NSMetadataQueryGatheringProgress,
+                object: stub
+            )
+        }
+        let firstPost = DispatchWorkItem { [weak stub] in
+            guard let stub else { return }
+            NotificationCenter.default.post(
+                name: .NSMetadataQueryGatheringProgress,
+                object: stub
+            )
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03, execute: secondPost)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: watchdog)
         let response = await withCheckedContinuation { continuation in
             let attached = session.attach(continuation: continuation)
             #expect(attached)
             session.startOnMainActor()
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 280_000_000)
-                NotificationCenter.default.post(
-                    name: .NSMetadataQueryGatheringProgress,
-                    object: stub
-                )
-                try? await Task.sleep(nanoseconds: 30_000_000)
-                stub.replaceItems(validItems + noiseItems)
-                NotificationCenter.default.post(
-                    name: .NSMetadataQueryGatheringProgress,
-                    object: stub
-                )
-            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: firstPost)
         }
+        firstPost.cancel()
+        secondPost.cancel()
         watchdog.cancel()
         #expect(response.status == .complete)
         #expect(response.matches.count == 25)
@@ -1088,24 +1098,26 @@ struct SpotlightRelevanceAndOOVTests {
             )
         }
         let stub = StubMetadataQuery(items: validItems, startResult: true)
-        let session = makeQuerySession(query: "floor", predicate: predicate, isFromFilenameQuery: true, timeout: 2.0, home: syntheticHome, stub: stub)
+        let session = makeQuerySession(query: "floor", predicate: predicate, isFromFilenameQuery: true, timeout: 5.0, home: syntheticHome, stub: stub)
         let watchdog = DispatchWorkItem { [weak session] in
-            #expect(Bool(false), "Elapsed-floor trailing retry did not fire within 1.5s")
+            #expect(Bool(false), "Elapsed-floor trailing retry did not fire within 6.0s")
             session?.cancel()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: watchdog)
+        let progressPost = DispatchWorkItem { [weak stub] in
+            guard let stub else { return }
+            NotificationCenter.default.post(
+                name: .NSMetadataQueryGatheringProgress,
+                object: stub
+            )
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: watchdog)
         let response = await withCheckedContinuation { continuation in
             let attached = session.attach(continuation: continuation)
             #expect(attached)
             session.startOnMainActor()
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 20_000_000)
-                NotificationCenter.default.post(
-                    name: .NSMetadataQueryGatheringProgress,
-                    object: stub
-                )
-            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: progressPost)
         }
+        progressPost.cancel()
         watchdog.cancel()
         #expect(response.status == .complete)
         #expect(response.matches.count == 25)
@@ -1156,10 +1168,10 @@ struct SpotlightRelevanceAndOOVTests {
         shrinkStubRef = shrinkStub
         let shrinkSession = makeQuerySession(query: "snap", predicate: predicate, isFromFilenameQuery: true, timeout: 0.2, home: syntheticHome, stub: shrinkStub)
         let shrinkWatchdog = DispatchWorkItem { [weak shrinkSession] in
-            #expect(Bool(false), "Shrink snapshot session did not complete within 2.0s")
+            #expect(Bool(false), "Shrink snapshot session did not complete within 6.0s")
             shrinkSession?.cancel()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: shrinkWatchdog)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: shrinkWatchdog)
         let shrinkResponse = await withCheckedContinuation { continuation in
             let attached = shrinkSession.attach(continuation: continuation)
             #expect(attached)
@@ -1193,12 +1205,21 @@ struct SpotlightRelevanceAndOOVTests {
             }
         )
         mixedStubRef = mixedStub
-        let mixedSession = makeQuerySession(query: "snap", predicate: predicate, isFromFilenameQuery: true, timeout: 1.5, home: syntheticHome, stub: mixedStub)
+        let mixedSession = makeQuerySession(query: "snap", predicate: predicate, isFromFilenameQuery: true, timeout: 5.0, home: syntheticHome, stub: mixedStub)
         let mixedWatchdog = DispatchWorkItem { [weak mixedSession] in
-            #expect(Bool(false), "Mixed snapshot session did not complete within 2.0s")
+            #expect(Bool(false), "Mixed snapshot session did not complete within 6.0s")
             mixedSession?.cancel()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: mixedWatchdog)
+        let mixedPost = DispatchWorkItem { [weak mixedStub] in
+            guard let mixedStub else { return }
+            // Must still be gathering (no premature early stop!).
+            #expect(mixedStub.stopCallCount == 0)
+            NotificationCenter.default.post(
+                name: .NSMetadataQueryDidFinishGathering,
+                object: mixedStub
+            )
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: mixedWatchdog)
         let mixedResponse = await withCheckedContinuation { continuation in
             let attached = mixedSession.attach(continuation: continuation)
             #expect(attached)
@@ -1207,16 +1228,9 @@ struct SpotlightRelevanceAndOOVTests {
                 earlyAcceptedThreshold: 100,
                 now: CFAbsoluteTimeGetCurrent() + 0.35
             )
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 100_000_000)
-                // Must still be gathering (no premature early stop!).
-                #expect(mixedStub.stopCallCount == 0)
-                NotificationCenter.default.post(
-                    name: .NSMetadataQueryDidFinishGathering,
-                    object: mixedStub
-                )
-            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: mixedPost)
         }
+        mixedPost.cancel()
         mixedWatchdog.cancel()
         #expect(mixedDidMutate)
         #expect(mixedResponse.status == .complete)

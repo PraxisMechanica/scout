@@ -23,7 +23,7 @@ EOF
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --release)
-            CONFIG_ARGS=(-c release)
+            CONFIG_ARGS=(-c release --no-parallel)
             shift
             ;;
         -h|--help)

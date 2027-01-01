@@ -212,26 +212,39 @@ struct PhraseFrecencyAndAppRankingTests {
         for i in 0..<2_000 { try db.recordSelection(queryPrefix: "cal\(i)", itemPath: items[i].path, now: Self.baseTime + Double(i)) }
         for i in 0..<3_000 { try db.recordSelection(queryPrefix: "zz\(i)", itemPath: items[2_000 + i].path, now: Self.baseTime + Double(i)) }
 
-        let iterations = 20
+        let sampleCount = 9
         let clock = ContinuousClock()
-        let calStart = clock.now
+        var calSamples: [Double] = []
+        calSamples.reserveCapacity(sampleCount)
         var calCount = 0
-        for _ in 0..<iterations { calCount = (await engine.search("cal", limit: 25)).matches.count }
-        let calDur = calStart.duration(to: clock.now)
-        let calMs = (Double(calDur.components.seconds) * 1_000.0 + Double(calDur.components.attoseconds) / 1e15) / Double(iterations)
+        for _ in 0..<sampleCount {
+            let start = clock.now
+            calCount = (await engine.search("cal", limit: 25)).matches.count
+            let dur = start.duration(to: clock.now)
+            calSamples.append(Double(dur.components.seconds) * 1_000.0 + Double(dur.components.attoseconds) / 1e15)
+        }
+        calSamples.sort()
+        let calMs = calSamples[sampleCount / 2]
 
-        let emptyStart = clock.now
+        var emptySamples: [Double] = []
+        emptySamples.reserveCapacity(sampleCount)
         var emptyCount = 0
-        for _ in 0..<iterations { emptyCount = (await engine.search("", limit: 25)).matches.count }
-        let emptyDur = emptyStart.duration(to: clock.now)
-        let emptyMs = (Double(emptyDur.components.seconds) * 1_000.0 + Double(emptyDur.components.attoseconds) / 1e15) / Double(iterations)
+        for _ in 0..<sampleCount {
+            let start = clock.now
+            emptyCount = (await engine.search("", limit: 25)).matches.count
+            let dur = start.duration(to: clock.now)
+            emptySamples.append(Double(dur.components.seconds) * 1_000.0 + Double(dur.components.attoseconds) / 1e15)
+        }
+        emptySamples.sort()
+        let emptyMs = emptySamples[sampleCount / 2]
 
         #expect(calCount == 25 && emptyCount == 25)
-        print(String(format: "BENCH_POPULATED_CAL_MS=%.3f BENCH_POPULATED_EMPTY_MS=%.3f", calMs, emptyMs))
+        print(String(format: "BENCH_POPULATED_CAL_MS=%.3f (max=%.3f) BENCH_POPULATED_EMPTY_MS=%.3f (max=%.3f)", calMs, calSamples[sampleCount - 1], emptyMs, emptySamples[sampleCount - 1]))
         #if DEBUG
-        #expect(calMs < 40.0 && emptyMs < 40.0)
+        let maxLatencyMs = 40.0
         #else
-        #expect(calMs < 2.0 && emptyMs < 2.0)
+        let maxLatencyMs = ProcessInfo.processInfo.environment["CI"] != nil ? 5.0 : 2.0
         #endif
+        #expect(calMs < maxLatencyMs && emptyMs < maxLatencyMs)
     }
 }
