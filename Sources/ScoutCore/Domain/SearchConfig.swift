@@ -42,12 +42,19 @@ public struct SearchConfig: Sendable {
             "/System/Applications",
         ]
 
-        let userApplications = "\(home)/Applications"
-        var isDirectory: ObjCBool = false
-        if fileManager.fileExists(atPath: userApplications, isDirectory: &isDirectory),
-            isDirectory.boolValue
-        {
-            roots.append(userApplications)
+        let optionalApplicationRoots = [
+            "/System/Library/CoreServices/Applications",
+            "/System/Library/CoreServices/Finder.app/Contents/Applications",
+            "/System/Library/CoreServices/Finder.app",
+            "\(home)/Applications",
+        ]
+        for path in optionalApplicationRoots {
+            var isDirectory: ObjCBool = false
+            if fileManager.fileExists(atPath: path, isDirectory: &isDirectory),
+                isDirectory.boolValue
+            {
+                roots.append(path)
+            }
         }
 
         roots.append(home)

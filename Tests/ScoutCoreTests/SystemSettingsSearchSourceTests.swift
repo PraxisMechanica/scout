@@ -741,4 +741,102 @@ struct SystemSettingsSearchSourceTests {
             #expect(!pane.settingsURL.hasSuffix(":"))
         }
     }
+
+    @Test("Live catalog: exact and strong-prefix CoreServices apps outrank System Settings while exact Settings still win")
+    func liveCatalogExactAndPrefixAppsVsSystemSettings() async throws {
+        let items = [
+            APFSCrawler.makeApplicationItem(
+                path: "/System/Library/CoreServices/Finder.app/Contents/Applications/AirDrop.app",
+                bundleName: "AirDrop.app",
+                parentName: "Applications",
+                modifiedAt: 100
+            ),
+            APFSCrawler.makeApplicationItem(
+                path: "/System/Library/CoreServices/Applications/Keychain Access.app",
+                bundleName: "Keychain Access.app",
+                parentName: "Applications",
+                modifiedAt: 100
+            ),
+            APFSCrawler.makeApplicationItem(
+                path: "/System/Library/CoreServices/Finder.app",
+                bundleName: "Finder.app",
+                parentName: "CoreServices",
+                modifiedAt: 100
+            ),
+            APFSCrawler.makeApplicationItem(
+                path: "/System/Applications/Utilities/Bluetooth File Exchange.app",
+                bundleName: "Bluetooth File Exchange.app",
+                parentName: "Utilities",
+                modifiedAt: 100
+            ),
+            APFSCrawler.makeApplicationItem(
+                path: "/System/Applications/Calculator.app",
+                bundleName: "Calculator.app",
+                parentName: "Applications",
+                modifiedAt: 100
+            ),
+            IndexedItem(path: "/Users/test/Code/repo/SECURITY.md", kind: .file),
+        ]
+        let engine = try Self.makeEngine(items: items, enableVectorSearch: true, catalog: Self.liveCatalog)
+
+        let airDropSettingID = "setting:com.apple.AirDrop-Handoff-Settings.extension"
+
+        let airdropMatches = (await engine.search("airdrop", limit: 10)).matches
+        #expect(airdropMatches.count >= 2)
+        #expect(airdropMatches[0].matchSource == .application)
+        #expect(airdropMatches[0].item.name == "AirDrop")
+        #expect(airdropMatches[1].matchSource == .systemSetting)
+        #expect(airdropMatches[1].id == airDropSettingID)
+
+        let airdrMatches = (await engine.search("airdr", limit: 10)).matches
+        #expect(airdrMatches.count >= 2)
+        #expect(airdrMatches[0].matchSource == .application)
+        #expect(airdrMatches[0].item.name == "AirDrop")
+        #expect(airdrMatches[1].matchSource == .systemSetting)
+        #expect(airdrMatches[1].id == airDropSettingID)
+
+        let keychainTop = try await Self.top(engine, "keychain")
+        #expect(keychainTop.matchSource == .application)
+        #expect(keychainTop.item.name == "Keychain Access")
+
+        let finderTop = try await Self.top(engine, "finder")
+        #expect(finderTop.matchSource == .application)
+        #expect(finderTop.item.name == "Finder")
+
+        let bluetoothMatches = (await engine.search("bluetooth", limit: 10)).matches
+        #expect(bluetoothMatches.count >= 2)
+        #expect(bluetoothMatches[0].matchSource == .systemSetting)
+        #expect(bluetoothMatches[0].item.name == "Bluetooth")
+        #expect(bluetoothMatches[1].matchSource == .application)
+        #expect(bluetoothMatches[1].item.name == "Bluetooth File Exchange")
+
+        let bluMatches = (await engine.search("blu", limit: 10)).matches
+        #expect(bluMatches.count >= 2)
+        #expect(bluMatches[0].matchSource == .systemSetting)
+        #expect(bluMatches[0].item.name == "Bluetooth")
+        #expect(bluMatches[1].matchSource == .application)
+        #expect(bluMatches[1].item.name == "Bluetooth File Exchange")
+
+        let calTop = try await Self.top(engine, "cal")
+        #expect(calTop.matchSource == .application)
+        #expect(calTop.item.name == "Calculator")
+
+        let securityMatches = (await engine.search("security", limit: 10)).matches
+        #expect(securityMatches.count >= 2)
+        #expect(securityMatches[0].matchSource == .systemSetting)
+        #expect(securityMatches[0].item.name == "Privacy & Security")
+        let securityMD = try #require(securityMatches.first { $0.item.name == "SECURITY.md" })
+        #expect(securityMD.matchSource == .filename)
+        #expect(securityMatches[0].score > securityMD.score)
+
+        #expect((try await Self.top(engine, "dark")).item.name == "Appearance")
+        #expect((try await Self.top(engine, "privacy")).item.name == "Privacy & Security")
+        #expect((try await Self.top(engine, "date and time")).item.name == "Date & Time")
+
+        // Exact-phrase frecency still promotes the user's explicit selection over exact-name app boost.
+        engine.recordSelection(query: "airdrop", match: airdropMatches[1])
+        let afterSelection = (await engine.search("airdrop", limit: 10)).matches
+        #expect(afterSelection[0].matchSource == .systemSetting)
+        #expect(afterSelection[0].id == airDropSettingID)
+    }
 }

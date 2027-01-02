@@ -455,4 +455,73 @@ struct SyntheticFileSystemTests {
         _ = try #require(await waitForWatchingWithVectors(engine2))
         #expect(fileSystem.crawlCallCount == 2)
     }
+
+    @Test("App bundle root indexes as one application without recursing while nested Applications root crawls cleanly")
+    func appBundleRootAndNestedApplicationsRoot() async throws {
+        let finderRoot = "/System/Library/CoreServices/Finder.app"
+        let finderAppsRoot = "/System/Library/CoreServices/Finder.app/Contents/Applications"
+        let coreAppsRoot = "/System/Library/CoreServices/Applications"
+        let config = SearchConfig(
+            roots: [coreAppsRoot, finderAppsRoot, finderRoot],
+            excludedDirectoryNames: SearchConfig.default().excludedDirectoryNames,
+            excludedPathPrefixes: [],
+            databasePath: ":memory:",
+            maxDepth: 4,
+            maxIndexedItems: 1_000,
+            enableVectorSearch: false
+        )
+        let fs = InMemoryFileSystem(config: config)
+        fs.addApplication(at: finderRoot)
+        fs.addFile(at: "\(finderRoot)/Contents/Info.plist", size: 1_024)
+        fs.addFile(at: "\(finderRoot)/Contents/MacOS/Finder", size: 65_536)
+        fs.addApplication(at: "\(finderAppsRoot)/AirDrop.app")
+        fs.addApplication(at: "\(coreAppsRoot)/Keychain Access.app")
+
+        let engine = try SearchEngine(config: config, crawler: fs, watcherFactory: fs)
+        defer { engine.stop() }
+        await engine.start()
+        _ = try #require(await waitUntil {
+            if case let .watching(totalItems, _, _) = engine.currentStatus {
+                return totalItems == 3
+            }
+            return false
+        })
+
+        let paths = Set(try engine.database.loadAllItems().map(\.path))
+        #expect(paths == [
+            finderRoot,
+            "\(finderAppsRoot)/AirDrop.app",
+            "\(coreAppsRoot)/Keychain Access.app",
+        ])
+
+        // Rescanning the Finder.app bundle root must keep both Finder.app and nested AirDrop.app intact.
+        fs.triggerDirectoryRescan(at: finderRoot)
+        try? await Task.sleep(for: .milliseconds(100))
+        let pathsAfterRescan = Set(try engine.database.loadAllItems().map(\.path))
+        #expect(pathsAfterRescan == paths)
+
+        // Verify live APFSCrawler handles Finder.app and Finder.app/Contents/Applications on macOS.
+        let fm = FileManager.default
+        if fm.fileExists(atPath: finderRoot) && fm.fileExists(atPath: finderAppsRoot) {
+            let liveConfig = SearchConfig(
+                roots: [finderAppsRoot, finderRoot],
+                excludedDirectoryNames: SearchConfig.default().excludedDirectoryNames,
+                excludedPathPrefixes: [],
+                databasePath: ":memory:",
+                maxDepth: 2,
+                maxIndexedItems: 200,
+                enableVectorSearch: false
+            )
+            let crawled = APFSCrawler(config: liveConfig).crawl()
+            #expect(crawled.inaccessibleRoots.isEmpty)
+            let livePaths = Set(crawled.items.map(\.path))
+            #expect(livePaths.contains(finderRoot))
+            #expect(livePaths.contains("\(finderAppsRoot)/AirDrop.app"))
+            #expect(!livePaths.contains("\(finderRoot)/Contents/Info.plist"))
+            #expect(!livePaths.contains("\(finderRoot)/Contents/MacOS/Finder"))
+            let finderItem = try #require(crawled.items.first { $0.path == finderRoot })
+            #expect(finderItem.kind == .application)
+            #expect(finderItem.name == "Finder")
+        }
+    }
 }

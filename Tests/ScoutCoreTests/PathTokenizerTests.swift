@@ -169,10 +169,24 @@ struct PathTokenizerTests {
     }
 
     @Test("SearchConfig.default populates standard macOS roots and exclusions")
-    func searchConfigDefault() {
+    func searchConfigDefault() throws {
+        let fileManager = FileManager.default
+        let home = fileManager.homeDirectoryForCurrentUser.path
         let config = SearchConfig.default()
         #expect(config.roots.contains("/Applications"))
         #expect(config.roots.contains("/System/Applications"))
+        let homeIndex = try #require(config.roots.firstIndex(of: home))
+        for systemAppRoot in [
+            "/System/Library/CoreServices/Applications",
+            "/System/Library/CoreServices/Finder.app/Contents/Applications",
+            "/System/Library/CoreServices/Finder.app",
+        ] {
+            var isDirectory: ObjCBool = false
+            if fileManager.fileExists(atPath: systemAppRoot, isDirectory: &isDirectory), isDirectory.boolValue {
+                let rootIndex = try #require(config.roots.firstIndex(of: systemAppRoot))
+                #expect(rootIndex < homeIndex)
+            }
+        }
         #expect(config.excludedDirectoryNames.contains(".git"))
         #expect(config.excludedDirectoryNames.contains("node_modules"))
         #expect(config.excludedDirectoryNames.contains(".swiftpm"))
