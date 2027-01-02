@@ -20,12 +20,19 @@ struct UpdatePromptView: View {
         return nil
     }
 
-    private func subtitle(for release: ReleaseInfo) -> String {
+    private var subtitlePrimaryLine: String {
         if updater.signingInfo.preservesPermissionsAcrossUpdates {
-            return "Current: v\(updater.currentVersion.description) · Updates in place without reinstalling · Permissions preserved"
+            return "Current: v\(updater.currentVersion.description) · Updates in place without reinstalling"
         }
         let kind = updater.signingInfo == .unsigned ? "Unsigned" : "Ad-hoc signed"
-        return "Current: v\(updater.currentVersion.description) · \(kind) — Full Disk Access will need re-enabling after update"
+        return "Current: v\(updater.currentVersion.description) · \(kind)"
+    }
+
+    private var subtitleSecondaryLine: String {
+        if updater.signingInfo.preservesPermissionsAcrossUpdates {
+            return "Permissions preserved"
+        }
+        return "Full Disk Access will need re-enabling after update"
     }
 
     private func stageLabel(for stage: UpdateInstallStage, release: ReleaseInfo) -> String {
@@ -65,10 +72,13 @@ struct UpdatePromptView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Scout v\(release.version.description) is ready to install")
                         .font(.headline)
-                    Text(subtitle(for: release))
-                        .font(.caption)
-                        .foregroundStyle(updater.signingInfo.preservesPermissionsAcrossUpdates ? Color.secondary : Color.orange)
-                        .fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(subtitlePrimaryLine)
+                        Text(subtitleSecondaryLine)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(updater.signingInfo.preservesPermissionsAcrossUpdates ? Color.secondary : Color.orange)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
 

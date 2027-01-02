@@ -76,15 +76,17 @@ struct SettingsView: View {
         return "On: stable signing is required for silent auto-install so permissions are not reset."
     }
 
-    private var updaterVersionStatusText: String {
-        let base = "v\(updater.currentVersion.description) · \(updater.statusText)"
-        if case .available = updater.state, let checked = updater.lastCheckedText {
-            return "\(base) · \(checked)"
+    private var updaterVersionHeadline: String {
+        "v\(updater.currentVersion.description) · \(updater.statusText)"
+    }
+
+    private var updaterLastCheckedText: String? {
+        switch updater.state {
+        case .available, .upToDate:
+            return updater.lastCheckedText
+        default:
+            return nil
         }
-        if case .upToDate = updater.state, let checked = updater.lastCheckedText {
-            return "\(base) · \(checked)"
-        }
-        return base
     }
 
     var body: some View {
@@ -149,10 +151,17 @@ struct SettingsView: View {
                         ProgressView()
                             .controlSize(.small)
                     }
-                    Text(updaterVersionStatusText)
-                        .font(.caption)
-                        .foregroundStyle(isUpdateFailure ? .red : .secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(updaterVersionHeadline)
+                            .font(.caption)
+                            .foregroundStyle(isUpdateFailure ? .red : .secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let checked = updaterLastCheckedText {
+                            Text(checked)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     Spacer(minLength: 8)
 
                     if let release = updater.availableRelease {

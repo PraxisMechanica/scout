@@ -172,6 +172,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         viewModel.refreshSettingsState()
 
         if settingsWindow == nil {
+            let contentSize = NSSize(width: 440, height: 610)
             let hostingController = NSHostingController(
                 rootView: SettingsView(
                     viewModel: viewModel,
@@ -183,7 +184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 )
             )
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 430, height: 430),
+                contentRect: NSRect(origin: .zero, size: contentSize),
                 styleMask: [.titled, .closable],
                 backing: .buffered,
                 defer: false
@@ -191,7 +192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             window.title = "Scout Settings"
             window.isReleasedWhenClosed = false
             window.contentViewController = hostingController
-            window.setContentSize(NSSize(width: 430, height: 430))
+            window.setContentSize(contentSize)
             window.center()
             settingsWindow = window
         }
