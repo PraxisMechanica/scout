@@ -77,7 +77,7 @@ struct SearchViewModelSelectionTests {
     }
 
     @MainActor
-    @Test("Empty and whitespace queries show no results and collapse panel height across Scout and Spotlight while preserving app:")
+    @Test("Empty and whitespace queries show no results and collapse panel height while preserving app:")
     func emptyQueryHidesResultsAndCollapsesHeight() async throws {
         let engine = try SearchEngine(
             config: SearchConfig(
@@ -119,21 +119,7 @@ struct SearchViewModelSelectionTests {
         #expect(vm.resultsQuery == "")
         #expect(vm.desiredPanelHeight == compactHeight)
 
-        // Spotlight tab shows the compact handoff card with no stale Scout results.
-        let cardHeight = compactHeight + SearchHUDLayout.hairlineHeight + SearchHUDLayout.externalLauncherCardHeight
-        vm.selectTab(.spotlight)
-        if vm.activeTab == .spotlight {
-            #expect(vm.matches.isEmpty)
-            #expect(vm.resultsQuery == "")
-            #expect(vm.desiredPanelHeight == cardHeight)
-            vm.query = "   "
-            #expect(vm.matches.isEmpty)
-            #expect(vm.resultsQuery == "")
-            #expect(vm.desiredPanelHeight == cardHeight)
-        }
-
         // Explicit kind filter browsing still works on Scout.
-        vm.selectTab(.scout)
         vm.query = "app:"
         for _ in 0..<50 where vm.matches.isEmpty {
             try await Task.sleep(nanoseconds: 10_000_000)

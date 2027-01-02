@@ -500,12 +500,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .intersection([.command, .option, .control, .shift])
 
         switch event.keyCode {
-        case 48: // Tab / Shift-Tab
-            if modifiers.isSubset(of: [.shift]) {
-                let reverse = modifiers.contains(.shift)
-                    || event.charactersIgnoringModifiers == "\u{19}"
-                    || event.characters == "\u{19}"
-                viewModel.cycleTab(reverse: reverse)
+        case 48: // Tab
+            if modifiers.isEmpty || modifiers == .shift {
+                viewModel.cycleTab()
                 return true
             }
 

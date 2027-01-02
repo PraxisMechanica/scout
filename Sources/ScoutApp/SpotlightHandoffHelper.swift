@@ -114,8 +114,7 @@ enum SpotlightWindowMatcher {
 protocol SpotlightHandoffPerforming {
     var isAccessibilityTrusted: Bool { get }
     func openRealSpotlight(query: String, beforeShow: () -> Void) -> SpotlightHandoffResult
-    func openAccessibilitySettings()
-    func openMenuBarSettings()
+    func requestAccessibilityAccess()
     func openFinderSpotlight(query: String)
 }
 
@@ -123,9 +122,7 @@ protocol SpotlightHandoffPerforming {
 /// Accessibility (`AXUIElement`) and `CoreGraphics` (`CGEvent`) APIs.
 @MainActor
 final class MacOSSpotlightHandoff: SpotlightHandoffPerforming {
-    static let spotlightAppPath = "/System/Library/CoreServices/Spotlight.app"
     static let accessibilitySettingsURL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-    static let menuBarSettingsURL = "x-apple.systempreferences:com.apple.ControlCenter-Settings.extension"
 
     private static let hostBundleIDs = [
         "com.apple.Spotlight",
@@ -181,16 +178,10 @@ final class MacOSSpotlightHandoff: SpotlightHandoffPerforming {
         return .openedRealSpotlight
     }
 
-    func openAccessibilitySettings() {
+    func requestAccessibilityAccess() {
         // Matches kAXTrustedCheckOptionPrompt without referencing the non-Sendable C global.
         _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
         if let url = URL(string: Self.accessibilitySettingsURL) {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
-    func openMenuBarSettings() {
-        if let url = URL(string: Self.menuBarSettingsURL) {
             NSWorkspace.shared.open(url)
         }
     }

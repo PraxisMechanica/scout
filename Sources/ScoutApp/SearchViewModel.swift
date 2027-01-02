@@ -15,7 +15,6 @@ enum SearchHUDLayout {
     static let listVerticalPadding: CGFloat = 6
     static let maxListHeight: CGFloat = 392
     static let emptyStateHeight: CGFloat = 72
-    static let externalLauncherCardHeight: CGFloat = 88
     static let footerHeight: CGFloat = 28
 
     static func hasVisibleSnippet(_ match: SearchMatch) -> Bool {
@@ -50,10 +49,8 @@ final class SearchViewModel: ObservableObject {
     @Published var totalIndexed: Int = 0
     @Published var vectorIndexed: Int = 0
     @Published var indexStatus: IndexStatus = .idle(totalItems: 0, vectorItems: 0)
-    @Published var activeTab: SearchTab = .scout
+    let activeTab: SearchTab = .scout
     @Published private(set) var availableTabs: [SearchTab] = [.scout, .spotlight]
-    @Published private(set) var isSpotlightAccessibilityTrusted: Bool = false
-    @Published private(set) var spotlightTriggerUnavailable: Bool = false
     @Published private(set) var hotkeyState: HotkeyCoordinatorState
     @Published var inaccessibleRoots: [String] = []
     @Published var dismissedSpotlightBanner: Bool = false
@@ -82,6 +79,7 @@ final class SearchViewModel: ObservableObject {
     let iconCache: IconCache
     private let spotlightHandoff: any SpotlightHandoffPerforming
     private let availableTabsProvider: () -> [SearchTab]
+    private let openExternalLauncher: (ExternalLauncher, String) -> Void
     private let openURL: (URL) -> Bool
     private let revealURLs: ([URL]) -> Void
     private let copyText: (String) -> Void
@@ -125,6 +123,9 @@ final class SearchViewModel: ObservableObject {
         iconCache: IconCache? = nil,
         spotlightHandoff: any SpotlightHandoffPerforming = MacOSSpotlightHandoff(),
         availableTabsProvider: @escaping () -> [SearchTab] = { ExternalLauncherHelper.availableTabs() },
+        openExternalLauncher: @escaping (ExternalLauncher, String) -> Void = {
+            ExternalLauncherHelper.openLauncher($0, copyingQuery: $1)
+        },
         openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
         revealURLs: @escaping ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) },
         copyText: @escaping (String) -> Void = {
@@ -140,11 +141,11 @@ final class SearchViewModel: ObservableObject {
         self.iconCache = iconCache ?? IconCache()
         self.spotlightHandoff = spotlightHandoff
         self.availableTabsProvider = availableTabsProvider
+        self.openExternalLauncher = openExternalLauncher
         self.openURL = openURL
         self.revealURLs = revealURLs
         self.copyText = copyText
         self.availableTabs = availableTabsProvider()
-        self.isSpotlightAccessibilityTrusted = spotlightHandoff.isAccessibilityTrusted
         self.launchAtLoginEnabled = Bundle.main.bundleURL.pathExtension == "app"
             && SMAppService.mainApp.status == .enabled
 
@@ -156,7 +157,7 @@ final class SearchViewModel: ObservableObject {
     }
 
     var selectedURL: URL? {
-        guard activeTab == .scout, matches.indices.contains(selectedIndex) else {
+        guard matches.indices.contains(selectedIndex) else {
             return nil
         }
         let match = matches[selectedIndex]
@@ -187,15 +188,10 @@ final class SearchViewModel: ObservableObject {
             height += SearchHUDLayout.hairlineHeight + SearchHUDLayout.bannerHeight
         }
 
-        switch activeTab {
-        case .external, .spotlight:
-            height += SearchHUDLayout.hairlineHeight + SearchHUDLayout.externalLauncherCardHeight
-        case .scout:
-            if !matches.isEmpty {
-                height += SearchHUDLayout.hairlineHeight + resultsListHeight
-            } else if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                height += SearchHUDLayout.hairlineHeight + SearchHUDLayout.emptyStateHeight
-            }
+        if !matches.isEmpty {
+            height += SearchHUDLayout.hairlineHeight + resultsListHeight
+        } else if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            height += SearchHUDLayout.hairlineHeight + SearchHUDLayout.emptyStateHeight
         }
 
         return height
@@ -246,62 +242,27 @@ final class SearchViewModel: ObservableObject {
     func prepareForShow() {
         hotkeyCoordinator.refreshState()
         availableTabs = availableTabsProvider()
-        isSpotlightAccessibilityTrusted = spotlightHandoff.isAccessibilityTrusted
-        spotlightTriggerUnavailable = false
         focusRequestToken &+= 1
-        let wasOnOtherTab = activeTab != .scout
-        if wasOnOtherTab {
-            searchTask?.cancel()
-            searchTask = nil
-            activeTab = .scout
-            resetResults()
-            scheduleSearch(for: query)
-        } else if matches.isEmpty {
+        if matches.isEmpty {
             scheduleSearch(for: query)
         }
         notifyDesiredHeight()
     }
 
-    func selectTab(_ tab: SearchTab, fromTabCycle: Bool = false) {
+    func selectTab(_ tab: SearchTab) {
         guard availableTabs.contains(tab) else { return }
-        if tab == .spotlight {
-            isSpotlightAccessibilityTrusted = spotlightHandoff.isAccessibilityTrusted
-            let canInstantSwitch = !fromTabCycle || availableTabs.count == 2
-            if activeTab == .scout && canInstantSwitch && isSpotlightAccessibilityTrusted {
-                if openRealSpotlight() {
-                    return
-                }
-            }
-        }
-        guard activeTab != tab else {
-            onFocusSearchField?(false)
-            return
-        }
-
-        searchTask?.cancel()
-        searchTask = nil
-        activeTab = tab
-        if tab != .spotlight {
-            spotlightTriggerUnavailable = false
-        }
-        resetResults()
-
         switch tab {
-        case .external, .spotlight:
-            notifyDesiredHeight()
         case .scout:
-            scheduleSearch(for: query)
+            onFocusSearchField?(false)
+        case .spotlight:
+            launchRealSpotlight()
+        case let .external(launcher):
+            launchExternalLauncher(launcher)
         }
-
-        onFocusSearchField?(false)
     }
 
-    func cycleTab(reverse: Bool = false) {
-        guard availableTabs.count > 1 else { return }
-        let currentIndex = availableTabs.firstIndex(of: activeTab) ?? 0
-        let count = availableTabs.count
-        let nextIndex = reverse ? (currentIndex - 1 + count) % count : (currentIndex + 1) % count
-        selectTab(availableTabs[nextIndex], fromTabCycle: true)
+    func cycleTab() {
+        selectTab(.spotlight)
     }
 
     func clearQuery() {
@@ -324,20 +285,6 @@ final class SearchViewModel: ObservableObject {
     }
 
     func openMatch(at index: Int? = nil) {
-        switch activeTab {
-        case let .external(launcher):
-            launchExternalLauncher(launcher)
-            return
-        case .spotlight:
-            if isSpotlightAccessibilityTrusted {
-                _ = openRealSpotlight()
-            } else {
-                openSpotlightAccessibilitySettings()
-            }
-            return
-        case .scout:
-            break
-        }
         guard let target = resolveIndex(index) else { return }
         let match = matches[target]
         let opened: Bool
@@ -350,46 +297,6 @@ final class SearchViewModel: ObservableObject {
             engine.recordSelection(query: resultsQuery, match: match)
         }
         onHidePanel?()
-    }
-
-    func launchExternalLauncher(_ launcher: ExternalLauncher) {
-        ExternalLauncherHelper.openLauncher(
-            launcher,
-            copyingQuery: query.trimmingCharacters(in: .whitespacesAndNewlines)
-        )
-        onHidePanel?()
-    }
-
-    @discardableResult
-    func openRealSpotlight() -> Bool {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let result = spotlightHandoff.openRealSpotlight(query: trimmed) { [weak self] in
-            self?.onHidePanel?()
-        }
-        switch result {
-        case .openedRealSpotlight:
-            spotlightTriggerUnavailable = false
-            isSpotlightAccessibilityTrusted = true
-            return true
-        case .needsAccessibilityPermission:
-            isSpotlightAccessibilityTrusted = false
-            spotlightTriggerUnavailable = false
-            showSpotlightHandoffCard()
-            return false
-        case .spotlightTriggerUnavailable:
-            isSpotlightAccessibilityTrusted = spotlightHandoff.isAccessibilityTrusted
-            spotlightTriggerUnavailable = true
-            showSpotlightHandoffCard()
-            return false
-        }
-    }
-
-    func openSpotlightAccessibilitySettings() {
-        spotlightHandoff.openAccessibilitySettings()
-    }
-
-    func openSpotlightMenuBarSettings() {
-        spotlightHandoff.openMenuBarSettings()
     }
 
     func openInFinderSpotlight() {
@@ -570,13 +477,36 @@ final class SearchViewModel: ObservableObject {
         onDesiredHeightChanged?(desiredPanelHeight)
     }
 
-    private func showSpotlightHandoffCard() {
-        searchTask?.cancel()
-        searchTask = nil
-        activeTab = .spotlight
-        resetResults()
-        notifyDesiredHeight()
-        onFocusSearchField?(false)
+    private func launchRealSpotlight() {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard spotlightHandoff.isAccessibilityTrusted else {
+            spotlightHandoff.requestAccessibilityAccess()
+            showToast("Enable Accessibility for Scout to open Spotlight directly", duration: 2.5)
+            onHidePanel?()
+            return
+        }
+
+        let result = spotlightHandoff.openRealSpotlight(query: trimmed) { [weak self] in
+            self?.onHidePanel?()
+        }
+        switch result {
+        case .openedRealSpotlight:
+            return
+        case .needsAccessibilityPermission:
+            spotlightHandoff.requestAccessibilityAccess()
+            showToast("Enable Accessibility for Scout to open Spotlight directly", duration: 2.5)
+            onHidePanel?()
+        case .spotlightTriggerUnavailable:
+            spotlightHandoff.openFinderSpotlight(query: trimmed)
+            showToast("Opened Finder Spotlight (show Spotlight in Menu Bar for HUD)", duration: 2.5)
+            onHidePanel?()
+        }
+    }
+
+    private func launchExternalLauncher(_ launcher: ExternalLauncher) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        onHidePanel?()
+        openExternalLauncher(launcher, trimmed)
     }
 
     private func resetResults() {
@@ -592,7 +522,7 @@ final class SearchViewModel: ObservableObject {
         searchTask = nil
 
         let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        if activeTab != .scout || trimmed.isEmpty {
+        if trimmed.isEmpty {
             resetResults()
             notifyDesiredHeight()
             return
@@ -603,7 +533,6 @@ final class SearchViewModel: ObservableObject {
             let response = await engine.search(rawQuery, limit: 25)
             guard !Task.isCancelled,
                   let self,
-                  self.activeTab == .scout,
                   self.query == rawQuery
             else {
                 return

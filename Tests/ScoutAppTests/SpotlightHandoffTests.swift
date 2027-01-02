@@ -27,8 +27,7 @@ private final class FakeSpotlightHandoff: SpotlightHandoffPerforming {
     var isAccessibilityTrusted: Bool
     var nextResult: SpotlightHandoffResult = .openedRealSpotlight
     private(set) var openCalls: [String] = []
-    private(set) var accessibilitySettingsOpens = 0
-    private(set) var menuBarSettingsOpens = 0
+    private(set) var accessibilityRequests = 0
     private(set) var finderQueries: [String] = []
     private(set) var didInvokeBeforeShow = false
 
@@ -49,12 +48,8 @@ private final class FakeSpotlightHandoff: SpotlightHandoffPerforming {
         return .openedRealSpotlight
     }
 
-    func openAccessibilitySettings() {
-        accessibilitySettingsOpens += 1
-    }
-
-    func openMenuBarSettings() {
-        menuBarSettingsOpens += 1
+    func requestAccessibilityAccess() {
+        accessibilityRequests += 1
     }
 
     func openFinderSpotlight(query: String) {
@@ -82,7 +77,8 @@ struct SpotlightHandoffTests {
     @MainActor
     private static func makeViewModel(
         tabs: [SearchTab],
-        handoff: FakeSpotlightHandoff
+        handoff: FakeSpotlightHandoff,
+        openExternalLauncher: @escaping (ExternalLauncher, String) -> Void = { _, _ in }
     ) throws -> SearchViewModel {
         let engine = try makeEngine()
         return SearchViewModel(
@@ -94,6 +90,7 @@ struct SpotlightHandoffTests {
             ),
             spotlightHandoff: handoff,
             availableTabsProvider: { tabs },
+            openExternalLauncher: openExternalLauncher,
             openURL: { _ in true },
             revealURLs: { _ in },
             copyText: { _ in }
@@ -183,54 +180,30 @@ struct SpotlightHandoffTests {
     }
 
     @MainActor
-    @Test("Single-other-tab cycleTab and selectTab immediately hide Scout and open real Spotlight when trusted")
-    func instantSwitchWhenTwoTabsAndTrusted() throws {
-        let handoff = FakeSpotlightHandoff(isAccessibilityTrusted: true)
-        let vm = try Self.makeViewModel(tabs: [.scout, .spotlight], handoff: handoff)
-        var hideCount = 0
-        vm.onHidePanel = { hideCount += 1 }
-        vm.query = "  airdrop  "
-
-        vm.cycleTab()
-        #expect(handoff.openCalls == ["airdrop"])
-        #expect(handoff.didInvokeBeforeShow)
-        #expect(hideCount == 1)
-
-        vm.selectTab(.spotlight)
-        #expect(handoff.openCalls == ["airdrop", "airdrop"])
-        #expect(hideCount == 2)
-    }
-
-    @MainActor
-    @Test("Three-tab cycleTab lands on Spotlight card so Tab reaches Raycast, and Return opens real Spotlight")
-    func threeTabCycleLandsOnCardAndReturnLaunches() throws {
+    @Test("cycleTab and selectTab(.spotlight) immediately hide Scout and open real Spotlight even when Raycast is installed")
+    func instantSpotlightHandoffWhenTrusted() throws {
         let raycast = try #require(ExternalLauncher.knownMacOSLaunchers.first { $0.id == "raycast" })
         let handoff = FakeSpotlightHandoff(isAccessibilityTrusted: true)
         let vm = try Self.makeViewModel(tabs: [.scout, .spotlight, .external(raycast)], handoff: handoff)
         var hideCount = 0
         vm.onHidePanel = { hideCount += 1 }
-        vm.query = "notes"
+        vm.query = "  airdrop  "
 
         vm.cycleTab()
-        #expect(vm.activeTab == .spotlight)
-        #expect(handoff.openCalls.isEmpty)
-        #expect(hideCount == 0)
-
-        // Pressing Tab again moves past Spotlight to Raycast.
-        vm.cycleTab()
-        #expect(vm.activeTab == .external(raycast))
-
-        // Reverse Tab lands back on Spotlight card; Return launches real Spotlight.
-        vm.cycleTab(reverse: true)
-        #expect(vm.activeTab == .spotlight)
-        vm.openMatch()
-        #expect(handoff.openCalls == ["notes"])
+        #expect(vm.activeTab == .scout)
+        #expect(handoff.openCalls == ["airdrop"])
+        #expect(handoff.didInvokeBeforeShow)
         #expect(hideCount == 1)
+
+        vm.selectTab(.spotlight)
+        #expect(vm.activeTab == .scout)
+        #expect(handoff.openCalls == ["airdrop", "airdrop"])
+        #expect(hideCount == 2)
     }
 
     @MainActor
-    @Test("Untrusted Accessibility keeps Spotlight handoff card open and Return opens Accessibility settings")
-    func untrustedShowsAccessibilityCard() throws {
+    @Test("selectTab(.spotlight) immediately requests Accessibility access without showing an intermediate card")
+    func untrustedImmediatelyRequestsAccessibility() throws {
         let handoff = FakeSpotlightHandoff(isAccessibilityTrusted: false)
         let vm = try Self.makeViewModel(tabs: [.scout, .spotlight], handoff: handoff)
         var hideCount = 0
@@ -238,44 +211,61 @@ struct SpotlightHandoffTests {
         vm.query = "airdrop"
 
         vm.cycleTab()
-        #expect(vm.activeTab == .spotlight)
-        #expect(!vm.isSpotlightAccessibilityTrusted)
-        #expect(!vm.spotlightTriggerUnavailable)
-        #expect(handoff.openCalls.isEmpty)
-        #expect(hideCount == 0)
-
-        vm.openMatch()
-        #expect(handoff.accessibilitySettingsOpens == 1)
-        #expect(hideCount == 0)
-
-        // Granting Accessibility and re-showing updates trust state immediately.
-        handoff.isAccessibilityTrusted = true
-        vm.prepareForShow()
-        #expect(vm.isSpotlightAccessibilityTrusted)
         #expect(vm.activeTab == .scout)
+        #expect(handoff.accessibilityRequests == 1)
+        #expect(handoff.openCalls.isEmpty)
+        #expect(hideCount == 1)
+
+        // Race/revoked permission during openRealSpotlight also requests Accessibility directly.
+        handoff.isAccessibilityTrusted = true
+        handoff.nextResult = .needsAccessibilityPermission
+        vm.selectTab(.spotlight)
+        #expect(vm.activeTab == .scout)
+        #expect(handoff.accessibilityRequests == 2)
+        #expect(hideCount == 2)
     }
 
     @MainActor
-    @Test("Missing Spotlight trigger surfaces Menu Bar guidance without hiding Scout")
-    func unavailableTriggerShowsGuidance() throws {
+    @Test("Unavailable Spotlight trigger immediately falls back to Finder Spotlight with no dead-end card")
+    func unavailableTriggerFallsBackToFinderSpotlight() throws {
         let handoff = FakeSpotlightHandoff(isAccessibilityTrusted: true)
         handoff.nextResult = .spotlightTriggerUnavailable
         let vm = try Self.makeViewModel(tabs: [.scout, .spotlight], handoff: handoff)
         var hideCount = 0
         vm.onHidePanel = { hideCount += 1 }
-        vm.query = "airdrop"
+        vm.query = "  airdrop  "
 
-        vm.cycleTab()
-        #expect(vm.activeTab == .spotlight)
-        #expect(vm.spotlightTriggerUnavailable)
+        vm.selectTab(.spotlight)
+        #expect(vm.activeTab == .scout)
         #expect(handoff.openCalls == ["airdrop"])
-        #expect(hideCount == 0)
+        #expect(handoff.finderQueries == ["airdrop"])
+        #expect(vm.toastMessage == "Opened Finder Spotlight (show Spotlight in Menu Bar for HUD)")
+        #expect(hideCount == 1)
+    }
 
-        vm.openSpotlightMenuBarSettings()
-        #expect(handoff.menuBarSettingsOpens == 1)
+    @MainActor
+    @Test("selectTab(.external(.raycast)) immediately hides Scout and opens Raycast with trimmed query")
+    func externalLauncherHandsOffImmediately() throws {
+        let raycast = try #require(ExternalLauncher.knownMacOSLaunchers.first { $0.id == "raycast" })
+        let handoff = FakeSpotlightHandoff(isAccessibilityTrusted: true)
+        var launched: [(ExternalLauncher, String)] = []
+        var hideCount = 0
+        let vm = try Self.makeViewModel(
+            tabs: [.scout, .spotlight, .external(raycast)],
+            handoff: handoff,
+            openExternalLauncher: { launcher, query in
+                launched.append((launcher, query))
+            }
+        )
+        vm.onHidePanel = { hideCount += 1 }
+        vm.query = "  notes  "
 
-        vm.prepareForShow()
-        #expect(!vm.spotlightTriggerUnavailable)
+        vm.selectTab(.external(raycast))
+        #expect(vm.activeTab == .scout)
+        #expect(hideCount == 1)
+        #expect(launched.count == 1)
+        #expect(launched.first?.0 == raycast)
+        #expect(launched.first?.1 == "notes")
     }
 
     @MainActor
