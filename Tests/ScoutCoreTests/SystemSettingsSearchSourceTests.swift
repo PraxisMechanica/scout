@@ -779,19 +779,21 @@ struct SystemSettingsSearchSourceTests {
         ]
         let engine = try Self.makeEngine(items: items, enableVectorSearch: true, catalog: Self.liveCatalog)
 
+        let airDropSettingID = "setting:com.apple.AirDrop-Handoff-Settings.extension"
+
         let airdropMatches = (await engine.search("airdrop", limit: 10)).matches
         #expect(airdropMatches.count >= 2)
         #expect(airdropMatches[0].matchSource == .application)
         #expect(airdropMatches[0].item.name == "AirDrop")
         #expect(airdropMatches[1].matchSource == .systemSetting)
-        #expect(airdropMatches[1].item.name == "AirDrop & Continuity")
+        #expect(airdropMatches[1].id == airDropSettingID)
 
         let airdrMatches = (await engine.search("airdr", limit: 10)).matches
         #expect(airdrMatches.count >= 2)
         #expect(airdrMatches[0].matchSource == .application)
         #expect(airdrMatches[0].item.name == "AirDrop")
         #expect(airdrMatches[1].matchSource == .systemSetting)
-        #expect(airdrMatches[1].item.name == "AirDrop & Continuity")
+        #expect(airdrMatches[1].id == airDropSettingID)
 
         let keychainTop = try await Self.top(engine, "keychain")
         #expect(keychainTop.matchSource == .application)
@@ -835,6 +837,6 @@ struct SystemSettingsSearchSourceTests {
         engine.recordSelection(query: "airdrop", match: airdropMatches[1])
         let afterSelection = (await engine.search("airdrop", limit: 10)).matches
         #expect(afterSelection[0].matchSource == .systemSetting)
-        #expect(afterSelection[0].item.name == "AirDrop & Continuity")
+        #expect(afterSelection[0].id == airDropSettingID)
     }
 }
