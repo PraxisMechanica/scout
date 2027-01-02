@@ -249,6 +249,43 @@ struct SearchHUDView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Dismiss")
+
+            case let .updateAvailable(version):
+                Image(systemName: "arrow.up.circle.fill")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                (
+                    Text("Scout ")
+                    + Text("v\(version)").fontWeight(.semibold)
+                    + Text(" is available · updates in place")
+                )
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                Button("Review…") {
+                    viewModel.reviewUpdateAction()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+
+                Button("Later") {
+                    viewModel.deferUpdateAction()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Button {
+                    viewModel.skipUpdateAction()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .help("Skip v\(version)")
             }
         }
         .padding(.horizontal, 18)

@@ -273,6 +273,7 @@ public struct AppUpdater: Sendable {
     ) async throws {
         await onStageChange?(.downloading)
         let checksumsText = try await feedClient.fetchText(from: release.checksumsURL)
+        try Task.checkCancellation()
         guard let expectedSHA = Self.parseExpectedSHA256(from: checksumsText, assetName: release.zipAssetName) else {
             throw AppUpdaterError.checksumMissing(assetName: release.zipAssetName)
         }
@@ -281,9 +282,11 @@ public struct AppUpdater: Sendable {
         defer {
             try? FileManager.default.removeItem(at: downloadedZipURL)
         }
+        try Task.checkCancellation()
 
         await onStageChange?(.verifying)
         try Self.verifySHA256(fileURL: downloadedZipURL, expectedHex: expectedSHA)
+        try Task.checkCancellation()
 
         await onStageChange?(.installing)
         try await bundleUpdater.install(
@@ -677,14 +680,19 @@ public struct LocalAppBundleUpdater: AppBundleUpdater, Sendable {
         relaunch: Bool,
         onRequestTerminate: (@MainActor @Sendable () -> Void)?
     ) async throws {
-        try await Task.detached(priority: .userInitiated) {
+        let task = Task.detached(priority: .userInitiated) {
             try performInstall(
                 zipURL: zipURL,
                 expectedVersion: expectedVersion,
                 installedAppURL: installedAppURL,
                 relaunch: relaunch
             )
-        }.value
+        }
+        try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
 
         if relaunch {
             await onRequestTerminate?()
@@ -789,6 +797,7 @@ public struct LocalAppBundleUpdater: AppBundleUpdater, Sendable {
             arguments: ["-dr", "com.apple.quarantine", stagedAppURL.path]
         )
 
+        try Task.checkCancellation()
         try AppUpdater.replaceBundleAtomically(installedAppURL: installedAppURL, stagedAppURL: stagedAppURL)
 
         if relaunch {

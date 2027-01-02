@@ -4,6 +4,7 @@ struct SettingsView: View {
     @ObservedObject var viewModel: SearchViewModel
     @ObservedObject var settings: ScoutSettings
     @ObservedObject var updater: AppUpdaterController
+    var onOpenUpdatePrompt: () -> Void
 
     private var useCmdSpaceBinding: Binding<Bool> {
         Binding(
@@ -62,6 +63,32 @@ struct SettingsView: View {
         return false
     }
 
+    private var autoUpdateCaption: String {
+        if !updater.automaticallyInstallUpdates {
+            return "Off: prompts you in Scout when a new release is available so you can affirm or decline."
+        }
+        if updater.canAutoInstallSilently {
+            return "On: silently installs in place when idle; permissions are preserved."
+        }
+        if !updater.isBundledApp {
+            return "On: requires running Scout from a .app bundle to install updates silently."
+        }
+        return "On: stable signing is required for silent auto-install so permissions are not reset."
+    }
+
+    private var updaterVersionHeadline: String {
+        "v\(updater.currentVersion.description) · \(updater.statusText)"
+    }
+
+    private var updaterLastCheckedText: String? {
+        switch updater.state {
+        case .available, .upToDate:
+            return updater.lastCheckedText
+        default:
+            return nil
+        }
+    }
+
     var body: some View {
         Form {
             Section("Shortcuts") {
@@ -96,13 +123,27 @@ struct SettingsView: View {
             }
 
             Section("Updates") {
+                VStack(alignment: .leading, spacing: 3) {
+                    Toggle("Automatically install updates", isOn: $updater.automaticallyInstallUpdates)
+                    Text(autoUpdateCaption)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 HStack(spacing: 8) {
-                    Text("Version v\(updater.currentVersion.description)")
-                    Spacer(minLength: 8)
+                    Circle()
+                        .fill(updater.signingInfo.preservesPermissionsAcrossUpdates ? Color.green : Color.orange)
+                        .frame(width: 7, height: 7)
                     Text(updater.signingInfo.displayLabel)
                         .font(.caption)
-                        .foregroundStyle(updater.signingInfo.preservesPermissionsAcrossUpdates ? Color.secondary : Color.orange)
-                        .multilineTextAlignment(.trailing)
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 8)
+                    if updater.signingInfo.preservesPermissionsAcrossUpdates {
+                        Text("Permissions preserved")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 HStack(spacing: 8) {
@@ -110,31 +151,44 @@ struct SettingsView: View {
                         ProgressView()
                             .controlSize(.small)
                     }
-                    Text(updater.statusText)
-                        .font(.caption)
-                        .foregroundStyle(isUpdateFailure ? .red : .secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(updaterVersionHeadline)
+                            .font(.caption)
+                            .foregroundStyle(isUpdateFailure ? .red : .secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let checked = updaterLastCheckedText {
+                            Text(checked)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     Spacer(minLength: 8)
+
+                    if let release = updater.availableRelease {
+                        Button("Review v\(release.version.description)…") {
+                            onOpenUpdatePrompt()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+
+                    Button(updater.isBusy ? updater.checkButtonTitle : "Check Now") {
+                        updater.checkForUpdates(userInitiated: true)
+                    }
+                    .controlSize(.small)
+                    .disabled(updater.isBusy)
                 }
 
-                HStack(spacing: 8) {
-                    if let release = updater.availableRelease {
-                        Button("Update to v\(release.version.description) & Relaunch") {
-                            updater.installAvailableUpdate()
+                if let skipped = updater.skippedVersion {
+                    HStack(spacing: 8) {
+                        Text("Skipped v\(skipped)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 8)
+                        Button("Reset") {
+                            updater.resetSkippedVersion()
                         }
                         .controlSize(.small)
-                        .disabled(!updater.isBundledApp || updater.isBusy)
-
-                        Button("Release Notes") {
-                            updater.openReleaseNotes()
-                        }
-                        .controlSize(.small)
-                    } else {
-                        Button(updater.checkButtonTitle) {
-                            updater.checkForUpdates()
-                        }
-                        .controlSize(.small)
-                        .disabled(updater.isBusy)
                     }
                 }
 
