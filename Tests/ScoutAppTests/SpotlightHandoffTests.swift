@@ -160,6 +160,38 @@ struct SpotlightHandoffTests {
         ))
     }
 
+    @Test("SpotlightMenuBarMatcher computes valid menu bar icon centers and rejects invalid frames")
+    func menuBarCenterGeometry() {
+        #expect(
+            SpotlightMenuBarMatcher.menuBarCenter(
+                position: CGPoint(x: 1520, y: 4.5),
+                size: CGSize(width: 34, height: 24)
+            ) == CGPoint(x: 1537, y: 16.5)
+        )
+        #expect(SpotlightMenuBarMatcher.menuBarCenter(position: .zero, size: CGSize(width: 0, height: 24)) == nil)
+        #expect(SpotlightMenuBarMatcher.menuBarCenter(position: .zero, size: CGSize(width: 34, height: -1)) == nil)
+        #expect(SpotlightMenuBarMatcher.menuBarCenter(position: CGPoint(x: CGFloat.nan, y: 0), size: CGSize(width: 34, height: 24)) == nil)
+        #expect(SpotlightMenuBarMatcher.menuBarCenter(position: .zero, size: CGSize(width: CGFloat.infinity, height: 24)) == nil)
+    }
+
+    @Test("SpotlightQueryTransfer prefers AXValue without touching clipboard and falls back to paste only on failure")
+    func queryTransferFallback() {
+        var axValues: [String] = []
+        var pasted: [String] = []
+
+        #expect(SpotlightQueryTransfer.transfer("   ", setAXValue: { axValues.append($0); return true }, pasteFallback: { pasted.append($0) }) == false)
+        #expect(axValues.isEmpty)
+        #expect(pasted.isEmpty)
+
+        #expect(SpotlightQueryTransfer.transfer("  airdrop  ", setAXValue: { axValues.append($0); return true }, pasteFallback: { pasted.append($0) }) == true)
+        #expect(axValues == ["airdrop"])
+        #expect(pasted.isEmpty)
+
+        #expect(SpotlightQueryTransfer.transfer("  notes  ", setAXValue: { axValues.append($0); return false }, pasteFallback: { pasted.append($0) }) == false)
+        #expect(axValues == ["airdrop", "notes"])
+        #expect(pasted == ["notes"])
+    }
+
     @Test("SpotlightWindowMatcher accepts Spotlight panel windows and rejects menu bar icon windows")
     func windowMatcher() {
         let hudWindow: [String: Any] = [

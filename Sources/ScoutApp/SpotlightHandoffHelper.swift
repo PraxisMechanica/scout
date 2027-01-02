@@ -84,11 +84,43 @@ enum SpotlightMenuBarMatcher {
         return false
     }
 
+    static func menuBarCenter(position: CGPoint, size: CGSize) -> CGPoint? {
+        guard position.x.isFinite,
+              position.y.isFinite,
+              size.width.isFinite,
+              size.height.isFinite,
+              size.width > 0,
+              size.height > 0
+        else {
+            return nil
+        }
+        return CGPoint(x: position.x + size.width / 2, y: position.y + size.height / 2)
+    }
+
     private static func normalized(_ value: String?) -> String? {
         guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
         }
         return trimmed.lowercased()
+    }
+}
+
+enum SpotlightQueryTransfer {
+    /// Sets Spotlight's query directly via Accessibility `AXValue`, falling back to paste only on failure.
+    /// Returns `true` when `AXValue` succeeded and the clipboard was left untouched.
+    @discardableResult
+    static func transfer(
+        _ query: String,
+        setAXValue: (String) -> Bool,
+        pasteFallback: (String) -> Void
+    ) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if setAXValue(trimmed) {
+            return true
+        }
+        pasteFallback(trimmed)
+        return false
     }
 }
 
@@ -124,56 +156,42 @@ protocol SpotlightHandoffPerforming {
 final class MacOSSpotlightHandoff: SpotlightHandoffPerforming {
     static let accessibilitySettingsURL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
 
-    private static let hostBundleIDs = [
-        "com.apple.Spotlight",
-        "com.apple.controlcenter",
-        "com.apple.systemuiserver",
-    ]
+    private static let hostBundleIDs = ["com.apple.Spotlight", "com.apple.controlcenter", "com.apple.systemuiserver"]
+    nonisolated private static let spotlightBundleID = "com.apple.Spotlight"
     nonisolated private static let pasteVirtualKey: CGKeyCode = 9 // 'v'
-    nonisolated private static let maxSearchDepth = 3
-    nonisolated private static let windowPollInterval: TimeInterval = 0.025
-    nonisolated private static let maxWindowPollAttempts = 14 // ~350 ms
-    nonisolated private static let focusSettleDelay: TimeInterval = 0.04
+    nonisolated private static let maxMenuBarSearchDepth = 3
+    nonisolated private static let maxWindowSearchDepth = 8
+    nonisolated private static let hideSettleDelay: TimeInterval = 0.03
+    nonisolated private static let clickHoldDelay: TimeInterval = 0.03
+    nonisolated private static let cursorRestoreDelay: TimeInterval = 0.01
+    nonisolated private static let windowPollInterval: TimeInterval = 0.02
+    nonisolated private static let maxWindowPollAttempts = 25 // ~500 ms
+    nonisolated private static let focusSettleDelay: TimeInterval = 0.025
 
-    var isAccessibilityTrusted: Bool {
-        AXIsProcessTrusted()
-    }
+    var isAccessibilityTrusted: Bool { AXIsProcessTrusted() }
 
     func openRealSpotlight(query: String, beforeShow: () -> Void) -> SpotlightHandoffResult {
-        guard AXIsProcessTrusted() else {
-            return .needsAccessibilityPermission
-        }
-
-        let menuBarItem = findSpotlightMenuBarItem()
-        let fallbackShortcut = SpotlightShortcutDescriptor.extract(
-            from: try? SpotlightHotkeyHelper.currentSpotlightEntry()
-        )
-        guard menuBarItem != nil || fallbackShortcut != nil else {
-            return .spotlightTriggerUnavailable
-        }
+        guard AXIsProcessTrusted() else { return .needsAccessibilityPermission }
+        let menuBarCenter = findSpotlightMenuBarCenter()
+        let fallbackShortcut = SpotlightShortcutDescriptor.extract(from: try? SpotlightHotkeyHelper.currentSpotlightEntry())
+        guard menuBarCenter != nil || fallbackShortcut != nil else { return .spotlightTriggerUnavailable }
 
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            let pasteboard = NSPasteboard.general
-            pasteboard.clearContents()
-            pasteboard.setString(trimmed, forType: .string)
-        }
-
         beforeShow()
 
-        var triggered = false
-        if let menuBarItem {
-            triggered = AXUIElementPerformAction(menuBarItem, kAXPressAction as CFString) == .success
-        }
-        if !triggered, let fallbackShortcut {
-            triggered = Self.postKeyChord(keyCode: fallbackShortcut.keyCode, flags: fallbackShortcut.eventFlags)
-        }
-        guard triggered else {
-            return .spotlightTriggerUnavailable
-        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            // Let AppKit finish ordering out Scout's panel before firing the trigger.
+            Thread.sleep(forTimeInterval: Self.hideSettleDelay)
+            guard AXIsProcessTrusted() else { return }
 
-        if !trimmed.isEmpty {
-            scheduleQueryPaste()
+            if !Self.isSpotlightPanelOnScreen() {
+                var triggered = menuBarCenter.map(Self.clickMenuBarPointAndRestoreCursor) ?? false
+                if !triggered, let fallbackShortcut {
+                    triggered = Self.postKeyChord(keyCode: fallbackShortcut.keyCode, flags: fallbackShortcut.eventFlags)
+                }
+                guard triggered else { return }
+            }
+            if !trimmed.isEmpty { Self.applyQueryWhenReady(trimmed) }
         }
         return .openedRealSpotlight
     }
@@ -181,9 +199,7 @@ final class MacOSSpotlightHandoff: SpotlightHandoffPerforming {
     func requestAccessibilityAccess() {
         // Matches kAXTrustedCheckOptionPrompt without referencing the non-Sendable C global.
         _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-        if let url = URL(string: Self.accessibilitySettingsURL) {
-            NSWorkspace.shared.open(url)
-        }
+        if let url = URL(string: Self.accessibilitySettingsURL) { NSWorkspace.shared.open(url) }
     }
 
     func openFinderSpotlight(query: String) {
@@ -192,97 +208,160 @@ final class MacOSSpotlightHandoff: SpotlightHandoffPerforming {
 
     // MARK: - Private helpers
 
-    private func findSpotlightMenuBarItem() -> AXUIElement? {
+    private func findSpotlightMenuBarCenter() -> CGPoint? {
         for bundleID in Self.hostBundleIDs {
             for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleID) {
                 let appElement = AXUIElementCreateApplication(app.processIdentifier)
                 for attr in [kAXExtrasMenuBarAttribute, kAXMenuBarAttribute] {
-                    guard let bar = copyElement(appElement, attribute: attr as CFString),
-                          let match = searchChildren(of: bar, depth: 0)
-                    else {
-                        continue
+                    if let bar = Self.copyElement(appElement, attribute: attr as CFString),
+                       let center = searchMenuBarCenter(of: bar, depth: 0) {
+                        return center
                     }
-                    return match
                 }
             }
         }
         return nil
     }
 
-    private func searchChildren(of element: AXUIElement, depth: Int) -> AXUIElement? {
-        guard depth <= Self.maxSearchDepth else { return nil }
-        var rawChildren: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &rawChildren) == .success,
-              let children = rawChildren as? [AXUIElement]
-        else {
-            return nil
-        }
-
-        for child in children {
-            let role = copyString(child, attribute: kAXRoleAttribute as CFString)
-            if role == (kAXMenuBarItemRole as String) {
-                let identifier = copyString(child, attribute: kAXIdentifierAttribute as CFString)
-                let subrole = copyString(child, attribute: kAXSubroleAttribute as CFString)
-                let description = copyString(child, attribute: kAXDescriptionAttribute as CFString)
-                let title = copyString(child, attribute: kAXTitleAttribute as CFString)
-                if SpotlightMenuBarMatcher.isSpotlightMenuBarItem(
-                    identifier: identifier,
-                    subrole: subrole,
-                    description: description,
-                    title: title
-                ) {
-                    return child
-                }
+    private func searchMenuBarCenter(of element: AXUIElement, depth: Int) -> CGPoint? {
+        guard depth <= Self.maxMenuBarSearchDepth else { return nil }
+        for child in Self.copyElementArray(element, attribute: kAXChildrenAttribute as CFString) {
+            if Self.copyString(child, attribute: kAXRoleAttribute as CFString) == (kAXMenuBarItemRole as String),
+               SpotlightMenuBarMatcher.isSpotlightMenuBarItem(
+                   identifier: Self.copyString(child, attribute: kAXIdentifierAttribute as CFString),
+                   subrole: Self.copyString(child, attribute: kAXSubroleAttribute as CFString),
+                   description: Self.copyString(child, attribute: kAXDescriptionAttribute as CFString),
+                   title: Self.copyString(child, attribute: kAXTitleAttribute as CFString)
+               ),
+               let frame = Self.copyAXFrame(child),
+               let center = SpotlightMenuBarMatcher.menuBarCenter(position: frame.position, size: frame.size) {
+                return center
             }
-            if let nested = searchChildren(of: child, depth: depth + 1) {
-                return nested
+            if let nested = searchMenuBarCenter(of: child, depth: depth + 1) { return nested }
+        }
+        return nil
+    }
+
+    nonisolated private static func applyQueryWhenReady(_ trimmed: String) {
+        var windowVisible = false
+        var searchField: AXUIElement?
+        for _ in 0..<Self.maxWindowPollAttempts {
+            if let field = Self.findSpotlightSearchField() {
+                searchField = field
+                windowVisible = true
+                break
+            }
+            if Self.isSpotlightPanelOnScreen() { windowVisible = true }
+            Thread.sleep(forTimeInterval: Self.windowPollInterval)
+        }
+        guard windowVisible, AXIsProcessTrusted() else { return }
+
+        SpotlightQueryTransfer.transfer(
+            trimmed,
+            setAXValue: { text in
+                guard let searchField else { return false }
+                return AXUIElementSetAttributeValue(searchField, kAXValueAttribute as CFString, text as CFString) == .success
+            },
+            pasteFallback: Self.copyAndPasteQuery
+        )
+    }
+
+    nonisolated private static func findSpotlightSearchField() -> AXUIElement? {
+        let spotlightPIDs = Set(
+            NSRunningApplication.runningApplications(withBundleIdentifier: Self.spotlightBundleID).map(\.processIdentifier)
+        )
+        guard !spotlightPIDs.isEmpty else { return nil }
+
+        if let focused = Self.copyElement(AXUIElementCreateSystemWide(), attribute: kAXFocusedUIElementAttribute as CFString) {
+            var pid: pid_t = 0
+            if AXUIElementGetPid(focused, &pid) == .success, spotlightPIDs.contains(pid), Self.isSearchField(focused) {
+                return focused
+            }
+        }
+        for pid in spotlightPIDs {
+            for window in Self.copyElementArray(AXUIElementCreateApplication(pid), attribute: kAXWindowsAttribute as CFString) {
+                if let field = Self.searchField(in: window, depth: 0) { return field }
             }
         }
         return nil
     }
 
-    private func copyElement(_ element: AXUIElement, attribute: CFString) -> AXUIElement? {
+    nonisolated private static func searchField(in element: AXUIElement, depth: Int) -> AXUIElement? {
+        guard depth <= Self.maxWindowSearchDepth else { return nil }
+        if Self.isSearchField(element) { return element }
+        for child in Self.copyElementArray(element, attribute: kAXChildrenAttribute as CFString) {
+            if let found = Self.searchField(in: child, depth: depth + 1) { return found }
+        }
+        return nil
+    }
+
+    nonisolated private static func isSearchField(_ element: AXUIElement) -> Bool {
+        Self.copyString(element, attribute: kAXRoleAttribute as CFString) == (kAXTextFieldRole as String)
+            || Self.copyString(element, attribute: kAXSubroleAttribute as CFString) == "AXSearchField"
+            || Self.copyString(element, attribute: kAXIdentifierAttribute as CFString) == "SpotlightSearchField"
+    }
+
+    nonisolated private static func copyElement(_ element: AXUIElement, attribute: CFString) -> AXUIElement? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success,
-              let value,
-              CFGetTypeID(value) == AXUIElementGetTypeID()
-        else {
-            return nil
-        }
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         return unsafeDowncast(value, to: AXUIElement.self)
     }
 
-    private func copyString(_ element: AXUIElement, attribute: CFString) -> String? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success else {
-            return nil
-        }
-        return value as? String
+    nonisolated private static func copyElementArray(_ element: AXUIElement, attribute: CFString) -> [AXUIElement] {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute, &raw) == .success else { return [] }
+        return (raw as? [AXUIElement]) ?? []
     }
 
-    private func scheduleQueryPaste() {
-        DispatchQueue.global(qos: .userInitiated).async {
-            var windowVisible = false
-            for _ in 0..<Self.maxWindowPollAttempts {
-                if Self.isSpotlightPanelOnScreen() {
-                    windowVisible = true
-                    break
-                }
-                Thread.sleep(forTimeInterval: Self.windowPollInterval)
-            }
-            guard windowVisible, AXIsProcessTrusted() else {
-                return
-            }
-            Thread.sleep(forTimeInterval: Self.focusSettleDelay)
-            _ = Self.postKeyChord(keyCode: Self.pasteVirtualKey, flags: .maskCommand)
+    nonisolated private static func copyString(_ element: AXUIElement, attribute: CFString) -> String? {
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, attribute, &value) == .success ? (value as? String) : nil
+    }
+
+    nonisolated private static func copyAXFrame(_ element: AXUIElement) -> (position: CGPoint, size: CGSize)? {
+        var rawPos: CFTypeRef?
+        var rawSize: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &rawPos) == .success,
+              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &rawSize) == .success,
+              let rawPos, CFGetTypeID(rawPos) == AXValueGetTypeID(),
+              let rawSize, CFGetTypeID(rawSize) == AXValueGetTypeID() else { return nil }
+        var position = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(unsafeDowncast(rawPos, to: AXValue.self), .cgPoint, &position),
+              AXValueGetValue(unsafeDowncast(rawSize, to: AXValue.self), .cgSize, &size) else { return nil }
+        return (position, size)
+    }
+
+    nonisolated private static func copyAndPasteQuery(_ query: String) {
+        DispatchQueue.main.sync {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(query, forType: .string)
         }
+        Thread.sleep(forTimeInterval: Self.focusSettleDelay)
+        _ = Self.postKeyChord(keyCode: Self.pasteVirtualKey, flags: .maskCommand)
+    }
+
+    nonisolated private static func clickMenuBarPointAndRestoreCursor(_ center: CGPoint) -> Bool {
+        let savedCursor = CGEvent(source: nil)?.location
+        guard let source = CGEventSource(stateID: .hidSystemState),
+              let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: center, mouseButton: .left),
+              let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: center, mouseButton: .left)
+        else { return false }
+        down.post(tap: .cghidEventTap)
+        Thread.sleep(forTimeInterval: Self.clickHoldDelay)
+        up.post(tap: .cghidEventTap)
+        Thread.sleep(forTimeInterval: Self.cursorRestoreDelay)
+        if let savedCursor {
+            CGWarpMouseCursorPosition(savedCursor)
+            CGAssociateMouseAndMouseCursorPosition(1)
+        }
+        return true
     }
 
     nonisolated private static func isSpotlightPanelOnScreen() -> Bool {
-        guard let list = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]] else {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return false
         }
         return list.contains(where: SpotlightWindowMatcher.isSpotlightPanelWindow)
@@ -293,9 +372,7 @@ final class MacOSSpotlightHandoff: SpotlightHandoffPerforming {
         guard let source = CGEventSource(stateID: .hidSystemState),
               let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false)
-        else {
-            return false
-        }
+        else { return false }
         keyDown.flags = flags
         keyUp.flags = flags
         keyDown.post(tap: .cghidEventTap)
