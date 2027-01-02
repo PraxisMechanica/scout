@@ -150,7 +150,7 @@ EOF
         -T /usr/bin/security
 
     echo "Marking \"$CERT_NAME\" as trusted for code signing..."
-    if ! security add-trusted-cert -d -r trustRoot -p codeSign -k "$KEYCHAIN" "$cert_pem"; then
+    if ! security add-trusted-cert -r trustRoot -p codeSign -k "$KEYCHAIN" "$cert_pem"; then
         echo "Warning: Could not automatically mark \"$CERT_NAME\" as trusted." >&2
         print_trust_instructions
         exit 0
