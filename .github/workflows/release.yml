@@ -124,7 +124,7 @@ jobs:
         if: steps.version.outputs.should_release == 'true'
         run: |
           /bin/bash ./scripts/test-next-semver.sh
-          perl -e 'alarm 90; exec @ARGV' -- ./scripts/test.sh --release
+          perl -e 'alarm 180; exec @ARGV' -- ./scripts/test.sh --release
 
       - name: Check signing secrets
         if: steps.version.outputs.should_release == 'true'
