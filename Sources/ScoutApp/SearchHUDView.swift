@@ -15,26 +15,12 @@ struct SearchHUDView: View {
                 bannerView(banner)
             }
 
-            switch viewModel.activeTab {
-            case let .external(launcher):
+            if !viewModel.matches.isEmpty {
                 hairline
-                externalLauncherCard(launcher)
-            case .spotlight:
-                if !viewModel.matches.isEmpty {
-                    hairline
-                    resultsList
-                } else if !trimmedQuery.isEmpty {
-                    hairline
-                    spotlightStatusView
-                }
-            case .scout:
-                if !viewModel.matches.isEmpty {
-                    hairline
-                    resultsList
-                } else if !trimmedQuery.isEmpty {
-                    hairline
-                    emptyState
-                }
+                resultsList
+            } else if !trimmedQuery.isEmpty {
+                hairline
+                emptyState
             }
 
             hairline
@@ -47,17 +33,6 @@ struct SearchHUDView: View {
         viewModel.query.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var searchPlaceholder: String {
-        switch viewModel.activeTab {
-        case .scout:
-            return "Search apps & files…"
-        case .spotlight:
-            return "Search macOS Spotlight…"
-        case let .external(launcher):
-            return "Type query for \(launcher.displayName)…"
-        }
-    }
-
     // MARK: - Search Bar
 
     private var searchBar: some View {
@@ -68,7 +43,7 @@ struct SearchHUDView: View {
 
             SearchInputField(
                 text: $viewModel.query,
-                placeholder: searchPlaceholder,
+                placeholder: "Search apps & files…",
                 focusRequestToken: viewModel.focusRequestToken,
                 onRegisterField: onRegisterSearchField
             )
@@ -86,9 +61,7 @@ struct SearchHUDView: View {
                 .help("Clear search")
             }
 
-            if viewModel.activeTab == .scout {
-                statusPill
-            }
+            statusPill
 
             tabStrip
         }
@@ -101,7 +74,7 @@ struct SearchHUDView: View {
         let strip = HStack(spacing: 2) {
             ForEach(viewModel.availableTabs) { tab in
                 let isActive = viewModel.activeTab == tab
-                let label = tab.isExternal ? "\(tab.displayName) ↗" : tab.displayName
+                let label = tab == .scout ? tab.displayName : "\(tab.displayName) ↗"
                 Button {
                     viewModel.selectTab(tab)
                 } label: {
@@ -345,95 +318,6 @@ struct SearchHUDView: View {
             .frame(height: SearchHUDLayout.emptyStateHeight)
     }
 
-    private var spotlightStatusView: some View {
-        let message: String = {
-            if viewModel.isSearchingSpotlight {
-                return viewModel.spotlightBackendStatus == .skipped
-                    ? "Searching System Settings…"
-                    : "Searching macOS Spotlight…"
-            }
-            switch viewModel.spotlightBackendStatus {
-            case .unavailable, .partialUnavailable:
-                return "Spotlight metadata unavailable — press ⌘⇧F to search in Finder"
-            case .timedOut, .partialTimeout:
-                return "Spotlight timed out — press ⌘⇧F to search in Finder"
-            case .partialLimit:
-                return "Spotlight returned incomplete results — try a more specific query"
-            case .skipped:
-                return "No matching System Settings"
-            case .complete, .cancelled:
-                return "No Spotlight matches — press ⌘⇧F to search in Finder"
-            }
-        }()
-        return HStack(spacing: 8) {
-            if viewModel.isSearchingSpotlight {
-                ProgressView()
-                    .controlSize(.small)
-            }
-            Text(message)
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: SearchHUDLayout.emptyStateHeight)
-    }
-
-    private func externalLauncherCard(_ launcher: ExternalLauncher) -> some View {
-        let queryText = trimmedQuery
-        let title = queryText.isEmpty
-            ? "Open \(launcher.displayName)"
-            : "Open \(launcher.displayName) with \"\(queryText)\""
-        let subtitle = queryText.isEmpty
-            ? "Hides Scout and opens \(launcher.displayName)."
-            : "Hides Scout, opens \(launcher.displayName), and copies your query for instant ⌘V."
-
-        return HStack(spacing: 14) {
-            if let appURL = ExternalLauncherHelper.installedURL(for: launcher) {
-                Image(nsImage: viewModel.iconCache.icon(forPath: appURL.path))
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 40, height: 40)
-            } else {
-                Image(systemName: "arrow.up.forward.app")
-                    .font(.system(size: 28, weight: .regular))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 40, height: 40)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                Text(subtitle)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-
-            Spacer(minLength: 10)
-
-            Button {
-                viewModel.launchExternalLauncher(launcher)
-            } label: {
-                Text("↩ Open \(launcher.displayName)")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Capsule().fill(Color.accentColor))
-            }
-            .buttonStyle(.plain)
-            .fixedSize(horizontal: true, vertical: false)
-        }
-        .padding(.horizontal, 18)
-        .frame(maxWidth: .infinity)
-        .frame(height: SearchHUDLayout.externalLauncherCardHeight)
-    }
-
     // MARK: - Footer
 
     private var footerBar: some View {
@@ -462,33 +346,17 @@ struct SearchHUDView: View {
     }
 
     private var footerLeftText: String {
-        if case let .external(launcher) = viewModel.activeTab {
-            return "Tab Switch  ·  ↩ Open \(launcher.displayName)  ·  Esc Hide"
-        }
         let toggle = viewModel.activeShortcutLabel == "None" ? "No Shortcut" : "\(viewModel.activeShortcutLabel) Toggle"
+        let tabHint = viewModel.availableTabs.contains(.spotlight) ? "  ·  Tab Spotlight" : ""
         if viewModel.matches.indices.contains(viewModel.selectedIndex),
            viewModel.matches[viewModel.selectedIndex].matchSource == .systemSetting
         {
-            return "\(toggle)  ·  Tab Switch  ·  ↩ Open  ·  ⌥↩ Copy URL  ·  Esc Hide"
+            return "\(toggle)\(tabHint)  ·  ↩ Open  ·  ⌥↩ Copy URL  ·  Esc Hide"
         }
-        return "\(toggle)  ·  Tab Switch  ·  ↩ Open  ·  ⌘↩ Finder  ·  ⌘⇧F Spotlight  ·  ⌘Y QuickLook"
+        return "\(toggle)\(tabHint)  ·  ↩ Open  ·  ⌘↩ Finder  ·  ⌘⇧F Spotlight  ·  ⌘Y QuickLook"
     }
 
     private var footerRightText: String {
-        if case let .external(launcher) = viewModel.activeTab {
-            return "\(launcher.displayName) ↗"
-        }
-
-        if viewModel.activeTab == .spotlight {
-            return SpotlightFooterFormatter.rightText(
-                matches: viewModel.matches,
-                elapsedMilliseconds: viewModel.elapsedMilliseconds,
-                status: viewModel.spotlightBackendStatus,
-                isSearching: viewModel.isSearchingSpotlight,
-                hasQuery: !trimmedQuery.isEmpty
-            )
-        }
-
         if !trimmedQuery.isEmpty {
             let formattedMs = String(format: "%.1f ms", viewModel.elapsedMilliseconds)
             let count = viewModel.matches.count

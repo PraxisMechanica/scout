@@ -55,8 +55,4 @@ enum ExternalLauncherHelper {
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
         return true
     }
-
-    static func openFinderSpotlight(query: String) {
-        NSWorkspace.shared.showSearchResults(forQueryString: query)
-    }
 }

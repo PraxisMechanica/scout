@@ -501,4 +501,87 @@ struct SemanticGuardAndVectorTopKTests {
             #expect(medianMs < maxLatencyMs, "Query '\(q)' median took \(medianMs)ms (p90 \(p90Ms)ms, max \(maxMs)ms, limit \(maxLatencyMs)ms)")
         }
     }
+
+    @Test("HybridWordEmbedder OOV semantic guard eliminates hash collisions while preserving real semantic and typo matches")
+    func oovSemanticCollisionRegression() async throws {
+        let embedder = HybridWordEmbedder()
+        let config = SearchConfig(
+            roots: ["/Users/test"],
+            excludedDirectoryNames: [],
+            excludedPathPrefixes: [],
+            databasePath: ":memory:",
+            maxDepth: 6,
+            maxIndexedItems: 100,
+            enableVectorSearch: true
+        )
+        let engine = try SearchEngine(config: config, embedder: embedder)
+
+        let items = [
+            IndexedItem(
+                id: 1,
+                path: "/System/Applications/Utilities/Bluetooth File Exchange.app",
+                kind: .application
+            ),
+            IndexedItem(
+                id: 2,
+                path: "/Users/test/pgdata/base/16384/17431",
+                kind: .file
+            ),
+            IndexedItem(
+                id: 3,
+                path: "/Users/test/pgdata/base/1/174",
+                kind: .file
+            ),
+            IndexedItem(
+                id: 4,
+                path: "/Users/test/project/src",
+                kind: .folder
+            ),
+            IndexedItem(
+                id: 5,
+                path: "/Users/test/cli/auth_minimax.py",
+                kind: .file
+            ),
+            IndexedItem(
+                id: 6,
+                path: "/Users/test/Finance/Q4_Budget_2025.xlsx",
+                kind: .file
+            ),
+            IndexedItem(
+                id: 7,
+                path: "/Users/test/infra/kubernetes_deploy.yaml",
+                kind: .file
+            ),
+        ]
+
+        try engine.indexItemsImmediately(items, embedSynchronously: true)
+
+        // 1. OOV query "bluetooth": Bluetooth File Exchange matches; bogus semantic hash collisions do not.
+        let bluetoothResponse = await engine.search("bluetooth", limit: 25)
+        let bluetoothNames = Set(bluetoothResponse.matches.map(\.item.name))
+        #expect(bluetoothNames.contains("Bluetooth File Exchange.app"))
+        #expect(!bluetoothNames.contains("17431"))
+        #expect(!bluetoothNames.contains("174"))
+        #expect(!bluetoothNames.contains("src"))
+        #expect(!bluetoothNames.contains("auth_minimax.py"))
+
+        // Verify hasSemanticSignal distinguishes in-vocab vs OOV queries cleanly.
+        let financeVec = try #require(embedder.embed(text: "finances"))
+        let bluetoothVec = try #require(embedder.embed(text: "bluetooth"))
+        #expect(HybridWordEmbedder.hasSemanticSignal(in: financeVec))
+        #expect(!HybridWordEmbedder.hasSemanticSignal(in: bluetoothVec))
+
+        // 2. In-vocabulary semantic query "finances": Q4_Budget_2025.xlsx still surfaces semantically.
+        let financeResponse = await engine.search("finances", limit: 25)
+        let budgetMatch = financeResponse.matches.first { $0.item.name == "Q4_Budget_2025.xlsx" }
+        #expect(budgetMatch != nil)
+        #expect(budgetMatch?.matchSource == .semanticFilename)
+        let financeNames = Set(financeResponse.matches.map(\.item.name))
+        #expect(!financeNames.contains("17431"))
+        #expect(!financeNames.contains("174"))
+
+        // 3. OOV typo query "kubernets": kubernetes_deploy.yaml still matches.
+        let k8sResponse = await engine.search("kubernets", limit: 25)
+        #expect(k8sResponse.matches.contains { $0.item.name == "kubernetes_deploy.yaml" })
+    }
 }
