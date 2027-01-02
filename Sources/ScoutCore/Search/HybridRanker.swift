@@ -38,6 +38,7 @@ public enum HybridRanker {
         public let globalFrecencyWeight: Double
         public let applicationBoost: Double
         public let applicationExactOrPrefixBoost: Double
+        public let applicationExactNameBoost: Double
 
         public static let `default` = Weights()
 
@@ -47,13 +48,14 @@ public enum HybridRanker {
             semanticThreshold: Float = 0.36,
             frecencyWeight: Double = 140.0,
             applicationBoost: Double = 110.0,
-            applicationExactOrPrefixBoost: Double = 240.0,
+            applicationExactOrPrefixBoost: Double = 280.0,
             lexicalSemanticWeight: Double = 55.0,
             exactPhraseBaseBoost: Double = 240.0,
             exactPhraseScoreWeight: Double = 240.0,
             exactPhraseRecencyWeight: Double = 620.0,
             prefixPhraseWeight: Double = 160.0,
-            globalFrecencyWeight: Double = 40.0
+            globalFrecencyWeight: Double = 40.0,
+            applicationExactNameBoost: Double = 440.0
         ) {
             self.lexicalWeight = lexicalWeight
             self.semanticWeight = semanticWeight
@@ -67,6 +69,7 @@ public enum HybridRanker {
             self.globalFrecencyWeight = globalFrecencyWeight
             self.applicationBoost = applicationBoost
             self.applicationExactOrPrefixBoost = applicationExactOrPrefixBoost
+            self.applicationExactNameBoost = applicationExactNameBoost
         }
     }
 
@@ -137,9 +140,13 @@ public enum HybridRanker {
 
             let appBoost: Double
             if !hasExactPhraseSelection, let lexical = candidate.lexical, candidate.item.kind == .application {
-                appBoost = lexical.isExactOrPrefix
-                    ? weights.applicationExactOrPrefixBoost
-                    : weights.applicationBoost
+                if lexical.isExactOrPrefix, Self.isExactApplicationName(candidate.item, queryLowercase: query.lowercase) {
+                    appBoost = weights.applicationExactNameBoost
+                } else if lexical.isExactOrPrefix {
+                    appBoost = weights.applicationExactOrPrefixBoost
+                } else {
+                    appBoost = weights.applicationBoost
+                }
             } else {
                 appBoost = 0
             }
@@ -442,6 +449,13 @@ public enum HybridRanker {
 
     private static func isBetterMergedMatch(_ candidate: SearchMatch, than existing: SearchMatch) -> Bool {
         compareCoreRank(candidate, existing) ?? false
+    }
+
+    private static func isExactApplicationName(_ item: IndexedItem, queryLowercase: String) -> Bool {
+        if item.lowercaseName == queryLowercase {
+            return true
+        }
+        return item.ext == "app" && item.stem.lowercased() == queryLowercase
     }
 
     @inline(__always)

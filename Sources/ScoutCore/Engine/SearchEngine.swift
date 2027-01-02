@@ -591,13 +591,19 @@ public final class SearchEngine: @unchecked Sendable {
         guard !normalized.isEmpty else { return }
 
         let prefixWithSlash = normalized == "/" ? "/" : normalized + "/"
-        let isRootDirectory = normalizedRoots.contains(normalized)
+        let isConfiguredRoot = normalizedRoots.contains(normalized)
+        let isAppRoot = isAppBundleRoot(normalized)
 
-        // Delete existing subtree from SQLite.
-        try? database.deleteItems(withPathPrefix: prefixWithSlash)
-        if !isRootDirectory {
+        // Delete existing subtree from SQLite without wiping nested roots under a `.app` root.
+        if isAppRoot {
             guard isCurrent(generation) else { return }
             try? database.deleteItems(paths: [normalized])
+        } else {
+            try? database.deleteItems(withPathPrefix: prefixWithSlash)
+            if !isConfiguredRoot {
+                guard isCurrent(generation) else { return }
+                try? database.deleteItems(paths: [normalized])
+            }
         }
 
         guard isCurrent(generation) else { return }
@@ -607,7 +613,10 @@ public final class SearchEngine: @unchecked Sendable {
         var removedIDs: [Int64] = []
         lock.withLock {
             for (path, id) in pathToItemID {
-                if path.hasPrefix(prefixWithSlash) || (!isRootDirectory && path == normalized) {
+                let matches = isAppRoot
+                    ? (path == normalized)
+                    : (path.hasPrefix(prefixWithSlash) || (!isConfiguredRoot && path == normalized))
+                if matches {
                     removedPaths.append(path)
                     removedIDs.append(id)
                 }
@@ -641,7 +650,7 @@ public final class SearchEngine: @unchecked Sendable {
 
         var itemsToUpsert: [IndexedItem] = []
 
-        if !isRootDirectory {
+        if !isConfiguredRoot || isAppRoot {
             switch evaluatePath(normalized) {
             case let .upsert(selfEvaluated):
                 itemsToUpsert.append(selfEvaluated)
@@ -656,7 +665,7 @@ public final class SearchEngine: @unchecked Sendable {
 
         if selfItem.kind == .folder && !isOpaque && !isDirectoryExcluded(name: dirName, path: normalized) {
             let remainingDepth: Int?
-            if isRootDirectory {
+            if isConfiguredRoot {
                 remainingDepth = config.maxDepth
             } else if let relativeDepth {
                 let nextDepth = config.maxDepth - (relativeDepth + 1)
@@ -1039,10 +1048,18 @@ public final class SearchEngine: @unchecked Sendable {
         return kept
     }
 
+    private func isAppBundleRoot(_ normalizedPath: String) -> Bool {
+        normalizedRoots.contains(normalizedPath)
+            && Self.lowercaseExtension(of: Self.lastPathComponent(of: normalizedPath)) == "app"
+    }
+
     private func isCovered(_ path: String, byDirectories dirs: [String]) -> Bool {
         for dir in dirs {
             if path == dir {
                 return true
+            }
+            if isAppBundleRoot(dir) {
+                continue
             }
             let prefix = dir == "/" ? "/" : dir + "/"
             if path.hasPrefix(prefix) {
