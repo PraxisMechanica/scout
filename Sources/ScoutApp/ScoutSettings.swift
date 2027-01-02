@@ -3,7 +3,15 @@ import Foundation
 import ScoutCore
 
 @MainActor
-final class ScoutSettings: ObservableObject, HotkeyPreferencesStoring {
+protocol UpdatePreferencesStoring: AnyObject {
+    var automaticallyInstallUpdates: Bool { get set }
+    var skippedUpdateVersion: String? { get set }
+    var snoozedUpdateUntil: Date? { get set }
+    var lastUpdateCheckAt: Date? { get set }
+}
+
+@MainActor
+final class ScoutSettings: ObservableObject, HotkeyPreferencesStoring, UpdatePreferencesStoring {
     enum Keys {
         static let cmdSpacePreference = "scout.cmdSpacePreference"
         static let legacyReplaceSpotlightCmdSpace = "scout.replaceSpotlightCmdSpace"
@@ -11,11 +19,16 @@ final class ScoutSettings: ObservableObject, HotkeyPreferencesStoring {
         static let enableOptionSpaceFallback = "scout.enableOptionSpaceFallback"
         static let restoreSpotlightOnQuit = "scout.restoreSpotlightOnQuit"
         static let hasShownFirstLaunchHUD = "scout.hasShownFirstLaunchHUD"
+        static let automaticallyInstallUpdates = "scout.automaticallyInstallUpdates"
+        static let skippedUpdateVersion = "scout.skippedUpdateVersion"
+        static let snoozedUpdateUntil = "scout.snoozedUpdateUntil"
+        static let lastUpdateCheckAt = "scout.lastUpdateCheckAt"
     }
 
     static let defaultEnableOptionSpaceFallback = true
     static let defaultRestoreSpotlightOnQuit = true
     static let defaultHasShownFirstLaunchHUD = false
+    static let defaultAutomaticallyInstallUpdates = false
 
     @Published var cmdSpacePreference: CmdSpacePreference {
         didSet {
@@ -51,6 +64,42 @@ final class ScoutSettings: ObservableObject, HotkeyPreferencesStoring {
         }
     }
 
+    @Published var automaticallyInstallUpdates: Bool {
+        didSet {
+            userDefaults.set(automaticallyInstallUpdates, forKey: Keys.automaticallyInstallUpdates)
+        }
+    }
+
+    @Published var skippedUpdateVersion: String? {
+        didSet {
+            if let skippedUpdateVersion {
+                userDefaults.set(skippedUpdateVersion, forKey: Keys.skippedUpdateVersion)
+            } else {
+                userDefaults.removeObject(forKey: Keys.skippedUpdateVersion)
+            }
+        }
+    }
+
+    @Published var snoozedUpdateUntil: Date? {
+        didSet {
+            if let snoozedUpdateUntil {
+                userDefaults.set(snoozedUpdateUntil, forKey: Keys.snoozedUpdateUntil)
+            } else {
+                userDefaults.removeObject(forKey: Keys.snoozedUpdateUntil)
+            }
+        }
+    }
+
+    @Published var lastUpdateCheckAt: Date? {
+        didSet {
+            if let lastUpdateCheckAt {
+                userDefaults.set(lastUpdateCheckAt, forKey: Keys.lastUpdateCheckAt)
+            } else {
+                userDefaults.removeObject(forKey: Keys.lastUpdateCheckAt)
+            }
+        }
+    }
+
     private let userDefaults: UserDefaults
 
     init(userDefaults: UserDefaults = .standard) {
@@ -59,6 +108,7 @@ final class ScoutSettings: ObservableObject, HotkeyPreferencesStoring {
             Keys.enableOptionSpaceFallback: Self.defaultEnableOptionSpaceFallback,
             Keys.restoreSpotlightOnQuit: Self.defaultRestoreSpotlightOnQuit,
             Keys.hasShownFirstLaunchHUD: Self.defaultHasShownFirstLaunchHUD,
+            Keys.automaticallyInstallUpdates: Self.defaultAutomaticallyInstallUpdates,
         ])
 
         let legacy: Bool? = userDefaults.object(forKey: Keys.legacyReplaceSpotlightCmdSpace) != nil
@@ -79,5 +129,9 @@ final class ScoutSettings: ObservableObject, HotkeyPreferencesStoring {
         self.enableOptionSpaceFallback = userDefaults.bool(forKey: Keys.enableOptionSpaceFallback)
         self.restoreSpotlightOnQuit = userDefaults.bool(forKey: Keys.restoreSpotlightOnQuit)
         self.hasShownFirstLaunchHUD = userDefaults.bool(forKey: Keys.hasShownFirstLaunchHUD)
+        self.automaticallyInstallUpdates = userDefaults.bool(forKey: Keys.automaticallyInstallUpdates)
+        self.skippedUpdateVersion = userDefaults.string(forKey: Keys.skippedUpdateVersion)
+        self.snoozedUpdateUntil = userDefaults.object(forKey: Keys.snoozedUpdateUntil) as? Date
+        self.lastUpdateCheckAt = userDefaults.object(forKey: Keys.lastUpdateCheckAt) as? Date
     }
 }

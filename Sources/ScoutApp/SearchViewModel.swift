@@ -31,6 +31,7 @@ enum SearchHUDLayout {
 enum SearchHUDBanner: Equatable {
     case spotlight
     case fullDiskAccess
+    case updateAvailable(String)
 }
 
 @MainActor
@@ -58,6 +59,7 @@ final class SearchViewModel: ObservableObject {
     @Published var inaccessibleRoots: [String] = []
     @Published var dismissedSpotlightBanner: Bool = false
     @Published var dismissedAccessBanner: Bool = false
+    @Published private(set) var availableUpdateVersion: String?
     @Published var toastMessage: String?
     @Published var focusRequestToken: Int = 0
     @Published var launchAtLoginEnabled: Bool = false
@@ -93,6 +95,9 @@ final class SearchViewModel: ObservableObject {
     var onSelectionChanged: ((URL?) -> Void)?
     var onDesiredHeightChanged: ((CGFloat) -> Void)?
     var onFocusSearchField: ((Bool) -> Void)?
+    var onReviewUpdate: (() -> Void)?
+    var onDeferUpdate: (() -> Void)?
+    var onSkipUpdate: (() -> Void)?
 
     private var searchTask: Task<Void, Never>?
     private var startTask: Task<Void, Never>?
@@ -173,6 +178,9 @@ final class SearchViewModel: ObservableObject {
         }
         if !inaccessibleRoots.isEmpty && !dismissedAccessBanner {
             return .fullDiskAccess
+        }
+        if let availableUpdateVersion {
+            return .updateAvailable(availableUpdateVersion)
         }
         return nil
     }
@@ -448,6 +456,29 @@ final class SearchViewModel: ObservableObject {
     func dismissAccessBannerAction() {
         dismissedAccessBanner = true
         notifyDesiredHeight()
+        onFocusSearchField?(false)
+    }
+
+    func setAvailableUpdateVersion(_ version: String?) {
+        guard availableUpdateVersion != version else { return }
+        let previousBanner = activeBanner
+        availableUpdateVersion = version
+        if activeBanner != previousBanner {
+            notifyDesiredHeight()
+        }
+    }
+
+    func reviewUpdateAction() {
+        onReviewUpdate?()
+    }
+
+    func deferUpdateAction() {
+        onDeferUpdate?()
+        onFocusSearchField?(false)
+    }
+
+    func skipUpdateAction() {
+        onSkipUpdate?()
         onFocusSearchField?(false)
     }
 

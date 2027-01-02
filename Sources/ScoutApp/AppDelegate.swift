@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var viewModel: SearchViewModel?
     private var panel: SearchPanel?
     private var settingsWindow: NSWindow?
+    private var updatePromptWindow: NSWindow?
     private var quickLook: QuickLookController?
     private var hotKeyManager: HotKeyManager?
     private var hotkeyCoordinator: ScoutHotkeyCoordinator?
@@ -32,7 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let createdSettings = ScoutSettings()
-        let createdUpdater = AppUpdaterController()
+        let createdUpdater = AppUpdaterController(preferences: createdSettings)
         let createdHotKeyManager = HotKeyManager()
         let createdCoordinator = ScoutHotkeyCoordinator(
             registrar: createdHotKeyManager,
@@ -82,6 +83,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         createdViewModel.onFocusSearchField = { [weak createdPanel] selectAll in
             createdPanel?.focusSearchField(selectAll: selectAll)
         }
+        createdViewModel.onReviewUpdate = { [weak self] in
+            self?.openUpdatePromptWindow()
+        }
+        createdViewModel.onDeferUpdate = { [weak createdUpdater] in
+            createdUpdater?.deferUpdate()
+        }
+        createdViewModel.onSkipUpdate = { [weak createdUpdater] in
+            createdUpdater?.skipAvailableUpdate()
+        }
+
+        createdUpdater.onBannerChanged = { [weak createdViewModel] release in
+            createdViewModel?.setAvailableUpdateVersion(release?.version.description)
+        }
+        createdUpdater.onUserInitiatedUpdateAvailable = { [weak self] _ in
+            self?.openUpdatePromptWindow()
+        }
 
         createdHotKeyManager.onTrigger = { [weak self] in
             self?.togglePanel()
@@ -100,6 +117,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         installKeyMonitor()
         installAppActivationObserver()
         createdViewModel.start()
+        createdUpdater.startBackgroundChecks(isPanelVisible: { [weak createdPanel] in
+            createdPanel?.isVisible == true
+        })
         if !createdSettings.hasShownFirstLaunchHUD && !CommandLine.arguments.contains("--smoke-check") {
             createdSettings.hasShownFirstLaunchHUD = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
@@ -119,6 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             appActivationObserver = nil
         }
         quickLook?.closePreviewIfVisible()
+        updater?.stopBackgroundChecks()
         viewModel?.stop()
     }
 
@@ -142,6 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func hidePanel() {
         quickLook?.closePreviewIfVisible()
         panel?.hidePanel()
+        updater?.handlePanelHidden()
     }
 
     private func openSettingsWindow() {
@@ -151,10 +173,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if settingsWindow == nil {
             let hostingController = NSHostingController(
-                rootView: SettingsView(viewModel: viewModel, settings: settings, updater: updater)
+                rootView: SettingsView(
+                    viewModel: viewModel,
+                    settings: settings,
+                    updater: updater,
+                    onOpenUpdatePrompt: { [weak self] in
+                        self?.openUpdatePromptWindow()
+                    }
+                )
             )
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 420, height: 390),
+                contentRect: NSRect(x: 0, y: 0, width: 430, height: 430),
                 styleMask: [.titled, .closable],
                 backing: .buffered,
                 defer: false
@@ -162,13 +191,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             window.title = "Scout Settings"
             window.isReleasedWhenClosed = false
             window.contentViewController = hostingController
-            window.setContentSize(NSSize(width: 420, height: 390))
+            window.setContentSize(NSSize(width: 430, height: 430))
             window.center()
             settingsWindow = window
         }
 
         NSApp.activate()
         settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    private func openUpdatePromptWindow() {
+        guard let updater else { return }
+        hidePanel()
+
+        if updatePromptWindow == nil {
+            let hostingController = NSHostingController(
+                rootView: UpdatePromptView(
+                    updater: updater,
+                    onClose: { [weak self] in
+                        self?.updatePromptWindow?.close()
+                    }
+                )
+            )
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 460, height: 320),
+                styleMask: [.titled, .closable],
+                backing: .buffered,
+                defer: false
+            )
+            window.title = "Software Update"
+            window.isReleasedWhenClosed = false
+            window.contentViewController = hostingController
+            window.setContentSize(NSSize(width: 460, height: 320))
+            window.center()
+            updatePromptWindow = window
+        }
+
+        NSApp.activate()
+        updatePromptWindow?.makeKeyAndOrderFront(nil)
     }
 
     private func setupMainMenu() {
@@ -307,8 +367,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsItem.target = self
         menu.addItem(settingsItem)
 
+        let updatesTitle: String
+        if let release = updater?.availableRelease, updater?.skippedVersion != release.version.description {
+            updatesTitle = "Update Available (v\(release.version.description))…"
+        } else {
+            updatesTitle = "Check for Updates…"
+        }
         let updatesItem = NSMenuItem(
-            title: "Check for Updates…",
+            title: updatesTitle,
             action: #selector(checkForUpdatesFromMenu),
             keyEquivalent: ""
         )
@@ -375,8 +441,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func checkForUpdatesFromMenu() {
         DispatchQueue.main.async { [weak self] in
-            self?.openSettingsWindow()
-            self?.updater?.checkForUpdates()
+            guard let self, let updater = self.updater else { return }
+            if let release = updater.availableRelease, updater.skippedVersion != release.version.description {
+                self.openUpdatePromptWindow()
+                return
+            }
+            let task = updater.checkForUpdates(userInitiated: true)
+            Task { @MainActor [weak self] in
+                await task?.value
+                guard let self else { return }
+                if self.updater?.availableRelease == nil {
+                    self.openSettingsWindow()
+                }
+            }
         }
     }
 
