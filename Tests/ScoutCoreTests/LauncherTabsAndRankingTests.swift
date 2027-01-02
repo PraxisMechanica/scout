@@ -1,4 +1,3 @@
-import CoreServices
 import Foundation
 import Testing
 @testable import ScoutCore
@@ -14,7 +13,7 @@ private struct StubLauncherChecker: LauncherAvailabilityChecking {
     }
 }
 
-@Suite("Dynamic Launcher Tabs, Spotlight Source, Hidden Dot-Dirs, and Word-Boundary Ranking")
+@Suite("Dynamic Launcher Tabs, Hidden Dot-Dirs, and Word-Boundary Ranking")
 struct LauncherTabsAndRankingTests {
     @Test("InstalledLauncherRegistry returns only Scout and Spotlight when no external launchers are installed")
     func registryZeroInstalled() {
@@ -57,174 +56,20 @@ struct LauncherTabsAndRankingTests {
         )
     }
 
-    @Test("NSMetadataSpotlightBackend.buildPredicate returns nil for empty and whitespace queries")
-    func spotlightPredicateEmptyOrWhitespace() {
-        #expect(NSMetadataSpotlightBackend.buildPredicate(for: ParsedQuery("")) == nil)
-        #expect(NSMetadataSpotlightBackend.buildPredicate(for: ParsedQuery("   \t\n  ")) == nil)
-        #expect(NSMetadataSpotlightBackend.buildPredicate(for: ParsedQuery("app:   ")) == nil)
-    }
+    @Test("SearchTab distinguishes Scout, Spotlight, and external launchers")
+    func searchTabMetadata() throws {
+        let raycast = try #require(ExternalLauncher.knownMacOSLaunchers.first { $0.id == "raycast" })
+        #expect(SearchTab.scout.id == "scout")
+        #expect(SearchTab.scout.displayName == "Scout")
+        #expect(!SearchTab.scout.isExternal)
 
-    @Test("NSMetadataSpotlightBackend.buildPredicate requires all terms across display name or text content")
-    func spotlightPredicateMultiTermCompound() throws {
-        let predicate = try #require(
-            NSMetadataSpotlightBackend.buildPredicate(for: ParsedQuery("operating budget"))
-        )
-        let compound = try #require(predicate as? NSCompoundPredicate)
-        #expect(compound.compoundPredicateType == .and)
-        #expect(compound.subpredicates.count == 2)
+        #expect(SearchTab.spotlight.id == "spotlight")
+        #expect(SearchTab.spotlight.displayName == "Spotlight")
+        #expect(!SearchTab.spotlight.isExternal)
 
-        let displayNameKey = kMDItemDisplayName as String
-        let textContentKey = kMDItemTextContent as String
-
-        for (index, term) in ["operating", "budget"].enumerated() {
-            let termGroup = try #require(compound.subpredicates[index] as? NSCompoundPredicate)
-            #expect(termGroup.compoundPredicateType == .or)
-            let format = termGroup.predicateFormat
-            #expect(format.contains(displayNameKey))
-            #expect(format.contains(textContentKey))
-            #expect(format.contains("*\(term)*"))
-        }
-    }
-
-    @Test("NSMetadataSpotlightBackend.buildPredicate escapes wildcards, quotes, and backslashes safely")
-    func spotlightPredicateEscapesSpecialCharacters() throws {
-        let rawTerm = #"a*b?c"d\e"#
-        let escaped = NSMetadataSpotlightBackend.escapeLikeTerm(rawTerm)
-        #expect(escaped == #"a\*b\?c\"d\\e"#)
-
-        let predicate = try #require(
-            NSMetadataSpotlightBackend.buildPredicate(for: ParsedQuery(rawTerm))
-        )
-        let compound = try #require(predicate as? NSCompoundPredicate)
-        #expect(compound.compoundPredicateType == .or)
-        #expect(compound.subpredicates.count == 2)
-
-        // Confirm the predicate can be evaluated in memory without throwing an exception.
-        let matchingObject: NSDictionary = [
-            (kMDItemDisplayName as String): rawTerm,
-            (kMDItemTextContent as String): "",
-        ]
-        #expect(predicate.evaluate(with: matchingObject))
-
-        let nonMatchingObject: NSDictionary = [
-            (kMDItemDisplayName as String): "axbyczdwe",
-            (kMDItemTextContent as String): "",
-        ]
-        #expect(!predicate.evaluate(with: nonMatchingObject))
-    }
-
-    @Test("NSMetadataSpotlightBackend.buildPredicate applies kind filters using kMDItemContentTypeTree")
-    func spotlightPredicateKindFilters() throws {
-        let contentTypeKey = kMDItemContentTypeTree as String
-
-        let appPredicate = try #require(
-            NSMetadataSpotlightBackend.buildPredicate(for: ParsedQuery("app:preview"))
-        )
-        let appFormat = appPredicate.predicateFormat
-        #expect(appFormat.contains(contentTypeKey))
-        #expect(appFormat.contains("com.apple.application-bundle"))
-        #expect(
-            appPredicate.evaluate(with: [
-                (kMDItemDisplayName as String): "Preview.app",
-                (kMDItemTextContent as String): "",
-                contentTypeKey: "com.apple.application-bundle",
-            ] as NSDictionary)
-        )
-        #expect(
-            !appPredicate.evaluate(with: [
-                (kMDItemDisplayName as String): "Preview.pdf",
-                (kMDItemTextContent as String): "",
-                contentTypeKey: "com.adobe.pdf",
-            ] as NSDictionary)
-        )
-
-        let dirPredicate = try #require(
-            NSMetadataSpotlightBackend.buildPredicate(for: ParsedQuery("dir:contracts"))
-        )
-        let dirFormat = dirPredicate.predicateFormat
-        #expect(dirFormat.contains(contentTypeKey))
-        #expect(dirFormat.contains("public.folder"))
-        #expect(
-            dirPredicate.evaluate(with: [
-                (kMDItemDisplayName as String): "Contracts",
-                (kMDItemTextContent as String): "",
-                contentTypeKey: "public.folder",
-            ] as NSDictionary)
-        )
-        #expect(
-            !dirPredicate.evaluate(with: [
-                (kMDItemDisplayName as String): "Contracts.pdf",
-                (kMDItemTextContent as String): "",
-                contentTypeKey: "com.adobe.pdf",
-            ] as NSDictionary)
-        )
-
-        let filePredicate = try #require(
-            NSMetadataSpotlightBackend.buildPredicate(for: ParsedQuery("file:review"))
-        )
-        let fileFormat = filePredicate.predicateFormat
-        #expect(fileFormat.contains(contentTypeKey))
-        #expect(fileFormat.contains("NOT"))
-        #expect(fileFormat.contains("public.folder"))
-        #expect(fileFormat.contains("com.apple.application-bundle"))
-        #expect(
-            filePredicate.evaluate(with: [
-                (kMDItemDisplayName as String): "Q1-Review.pdf",
-                (kMDItemTextContent as String): "",
-                contentTypeKey: "com.adobe.pdf",
-            ] as NSDictionary)
-        )
-        #expect(
-            !filePredicate.evaluate(with: [
-                (kMDItemDisplayName as String): "Review",
-                (kMDItemTextContent as String): "",
-                contentTypeKey: "public.folder",
-            ] as NSDictionary)
-        )
-        #expect(
-            !filePredicate.evaluate(with: [
-                (kMDItemDisplayName as String): "Review.app",
-                (kMDItemTextContent as String): "",
-                contentTypeKey: "com.apple.application-bundle",
-            ] as NSDictionary)
-        )
-    }
-
-    @Test("SpotlightSearchSource with StaticSpotlightBackend returns content snippets, filename ranges, and enforces filters and limits")
-    func spotlightSourceStaticBackend() async throws {
-        let backend = StaticSpotlightBackend(entries: StaticSpotlightBackend.sampleEntries)
-        let source = SpotlightSearchSource(backend: backend)
-
-        // Content match with contextual snippet.
-        let contentHits = await source.search(query: ParsedQuery("operating budget"), limit: 10)
-        #expect(contentHits.count == 1)
-        let budgetHit = try #require(contentHits.first)
-        #expect(budgetHit.item.name == "Q1-Financial-Review.pdf")
-        #expect(budgetHit.matchSource == .fileContent)
-        let snippet = try #require(budgetHit.snippet)
-        #expect(snippet.localizedCaseInsensitiveContains("operating budget"))
-
-        // Filename match with highlight ranges.
-        let nameHits = await source.search(query: ParsedQuery("Financial"), limit: 10)
-        let financialHit = try #require(nameHits.first { $0.item.name == "Q1-Financial-Review.pdf" })
-        #expect(financialHit.matchSource == .filename)
-        #expect(!financialHit.matchedRanges.isEmpty)
-
-        // Kind filter restrictions.
-        let appHits = await source.search(query: ParsedQuery("app:pre"), limit: 10)
-        #expect(appHits.map(\.item.name) == ["Preview.app"])
-
-        let dirHits = await source.search(query: ParsedQuery("dir:cont"), limit: 10)
-        #expect(dirHits.map(\.item.name) == ["Contracts"])
-
-        let fileOnlyEmpty = await source.search(query: ParsedQuery("file:Preview"), limit: 10)
-        #expect(fileOnlyEmpty.isEmpty)
-
-        // Limit enforcement and empty query guard.
-        let limited = await source.search(query: ParsedQuery("e"), limit: 2)
-        #expect(limited.count == 2)
-        #expect(await source.search(query: ParsedQuery("   "), limit: 10).isEmpty)
-        #expect(await source.search(query: ParsedQuery("operating budget"), limit: 0).isEmpty)
+        #expect(SearchTab.external(raycast).id == "external:raycast")
+        #expect(SearchTab.external(raycast).displayName == "Raycast")
+        #expect(SearchTab.external(raycast).isExternal)
     }
 
     @Test("InMemoryFileSystem skips hidden dot-directories while indexing regular dotfiles when skipHiddenDirectories is true")

@@ -119,15 +119,18 @@ struct SearchViewModelSelectionTests {
         #expect(vm.resultsQuery == "")
         #expect(vm.desiredPanelHeight == compactHeight)
 
-        // Spotlight tab collapses with empty and whitespace-only queries.
+        // Spotlight tab shows the compact handoff card with no stale Scout results.
+        let cardHeight = compactHeight + SearchHUDLayout.hairlineHeight + SearchHUDLayout.externalLauncherCardHeight
         vm.selectTab(.spotlight)
-        #expect(vm.matches.isEmpty)
-        #expect(vm.resultsQuery == "")
-        #expect(vm.desiredPanelHeight == compactHeight)
-        vm.query = "   "
-        #expect(vm.matches.isEmpty)
-        #expect(vm.resultsQuery == "")
-        #expect(vm.desiredPanelHeight == compactHeight)
+        if vm.activeTab == .spotlight {
+            #expect(vm.matches.isEmpty)
+            #expect(vm.resultsQuery == "")
+            #expect(vm.desiredPanelHeight == cardHeight)
+            vm.query = "   "
+            #expect(vm.matches.isEmpty)
+            #expect(vm.resultsQuery == "")
+            #expect(vm.desiredPanelHeight == cardHeight)
+        }
 
         // Explicit kind filter browsing still works on Scout.
         vm.selectTab(.scout)

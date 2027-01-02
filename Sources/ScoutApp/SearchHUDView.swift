@@ -20,13 +20,8 @@ struct SearchHUDView: View {
                 hairline
                 externalLauncherCard(launcher)
             case .spotlight:
-                if !viewModel.matches.isEmpty {
-                    hairline
-                    resultsList
-                } else if !trimmedQuery.isEmpty {
-                    hairline
-                    spotlightStatusView
-                }
+                hairline
+                spotlightHandoffCard
             case .scout:
                 if !viewModel.matches.isEmpty {
                     hairline
@@ -52,7 +47,7 @@ struct SearchHUDView: View {
         case .scout:
             return "Search apps & files…"
         case .spotlight:
-            return "Search macOS Spotlight…"
+            return "Type query for Spotlight…"
         case let .external(launcher):
             return "Type query for \(launcher.displayName)…"
         }
@@ -101,7 +96,7 @@ struct SearchHUDView: View {
         let strip = HStack(spacing: 2) {
             ForEach(viewModel.availableTabs) { tab in
                 let isActive = viewModel.activeTab == tab
-                let label = tab.isExternal ? "\(tab.displayName) ↗" : tab.displayName
+                let label = tab == .scout ? tab.displayName : "\(tab.displayName) ↗"
                 Button {
                     viewModel.selectTab(tab)
                 } label: {
@@ -345,37 +340,131 @@ struct SearchHUDView: View {
             .frame(height: SearchHUDLayout.emptyStateHeight)
     }
 
-    private var spotlightStatusView: some View {
-        let message: String = {
-            if viewModel.isSearchingSpotlight {
-                return viewModel.spotlightBackendStatus == .skipped
-                    ? "Searching System Settings…"
-                    : "Searching macOS Spotlight…"
-            }
-            switch viewModel.spotlightBackendStatus {
-            case .unavailable, .partialUnavailable:
-                return "Spotlight metadata unavailable — press ⌘⇧F to search in Finder"
-            case .timedOut, .partialTimeout:
-                return "Spotlight timed out — press ⌘⇧F to search in Finder"
-            case .partialLimit:
-                return "Spotlight returned incomplete results — try a more specific query"
-            case .skipped:
-                return "No matching System Settings"
-            case .complete, .cancelled:
-                return "No Spotlight matches — press ⌘⇧F to search in Finder"
-            }
-        }()
-        return HStack(spacing: 8) {
-            if viewModel.isSearchingSpotlight {
-                ProgressView()
-                    .controlSize(.small)
-            }
-            Text(message)
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
+    private var spotlightHandoffCard: some View {
+        let queryText = trimmedQuery
+        let needsAccess = !viewModel.isSpotlightAccessibilityTrusted
+        let triggerUnavailable = !needsAccess && viewModel.spotlightTriggerUnavailable
+
+        let title: String
+        let subtitle: String
+        if needsAccess {
+            title = "Switch to real macOS Spotlight"
+            subtitle = "Grant Accessibility access once so Scout can open native Spotlight directly."
+        } else if triggerUnavailable {
+            title = "Spotlight menu bar icon or shortcut needed"
+            subtitle = "Enable Spotlight in Menu Bar settings or assign a secondary Spotlight shortcut."
+        } else {
+            title = queryText.isEmpty
+                ? "Open Spotlight"
+                : "Open Spotlight with \"\(queryText)\""
+            subtitle = queryText.isEmpty
+                ? "Hides Scout and opens real macOS Spotlight."
+                : "Hides Scout, opens real macOS Spotlight, and transfers your query."
         }
+
+        return HStack(spacing: 14) {
+            if FileManager.default.fileExists(atPath: MacOSSpotlightHandoff.spotlightAppPath) {
+                Image(nsImage: viewModel.iconCache.icon(forPath: MacOSSpotlightHandoff.spotlightAppPath))
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 40, height: 40)
+            } else {
+                Image(systemName: "magnifyingglass.circle.fill")
+                    .font(.system(size: 32, weight: .regular))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 40, height: 40)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Text(subtitle)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 10)
+
+            if needsAccess {
+                HStack(spacing: 6) {
+                    Button {
+                        viewModel.openSpotlightAccessibilitySettings()
+                    } label: {
+                        Text("Grant Accessibility…")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(Color.accentColor))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                    Button {
+                        viewModel.openInFinderSpotlight()
+                    } label: {
+                        Text("Finder Search ⌘⇧F")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(Color.primary.opacity(0.10)))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+            } else if triggerUnavailable {
+                HStack(spacing: 6) {
+                    Button {
+                        viewModel.openSpotlightMenuBarSettings()
+                    } label: {
+                        Text("Menu Bar Settings…")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(Color.accentColor))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                    Button {
+                        viewModel.openInFinderSpotlight()
+                    } label: {
+                        Text("Finder Search ⌘⇧F")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(Color.primary.opacity(0.10)))
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+            } else {
+                Button {
+                    viewModel.openRealSpotlight()
+                } label: {
+                    Text("Open Spotlight ↩")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(Color.accentColor))
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+        .padding(.horizontal, 18)
         .frame(maxWidth: .infinity)
-        .frame(height: SearchHUDLayout.emptyStateHeight)
+        .frame(height: SearchHUDLayout.externalLauncherCardHeight)
     }
 
     private func externalLauncherCard(_ launcher: ExternalLauncher) -> some View {
@@ -462,8 +551,19 @@ struct SearchHUDView: View {
     }
 
     private var footerLeftText: String {
-        if case let .external(launcher) = viewModel.activeTab {
+        switch viewModel.activeTab {
+        case let .external(launcher):
             return "Tab Switch  ·  ↩ Open \(launcher.displayName)  ·  Esc Hide"
+        case .spotlight:
+            if !viewModel.isSpotlightAccessibilityTrusted {
+                return "Tab Switch  ·  ↩ Grant Accessibility  ·  ⌘⇧F Finder  ·  Esc Hide"
+            }
+            if viewModel.spotlightTriggerUnavailable {
+                return "Tab Switch  ·  ↩ Retry Spotlight  ·  ⌘⇧F Finder  ·  Esc Hide"
+            }
+            return "Tab Switch  ·  ↩ Open Spotlight  ·  ⌘⇧F Finder  ·  Esc Hide"
+        case .scout:
+            break
         }
         let toggle = viewModel.activeShortcutLabel == "None" ? "No Shortcut" : "\(viewModel.activeShortcutLabel) Toggle"
         if viewModel.matches.indices.contains(viewModel.selectedIndex),
@@ -480,13 +580,7 @@ struct SearchHUDView: View {
         }
 
         if viewModel.activeTab == .spotlight {
-            return SpotlightFooterFormatter.rightText(
-                matches: viewModel.matches,
-                elapsedMilliseconds: viewModel.elapsedMilliseconds,
-                status: viewModel.spotlightBackendStatus,
-                isSearching: viewModel.isSearchingSpotlight,
-                hasQuery: !trimmedQuery.isEmpty
-            )
+            return "Spotlight ↗"
         }
 
         if !trimmedQuery.isEmpty {
